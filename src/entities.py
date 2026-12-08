@@ -244,15 +244,17 @@ class Agent:
         self.burn_tick = 0.0
         self.burn_attacker = None
 
-        # Movement & MI3 Crawl
+        # Movement & MI3 Crawl + Precision Input Buffering
         self.on_ground = False
         self.crawling = False
         self.crawl_hold_time = 0.0
         self.coyote_timer = 0.0
+        self.jump_buffer_timer = 0.0
         self.air_jumps_left = 1
         self.drop_thru_timer = 0.0
         self.door_grace = 0.0
         self.anim_timer = 0.0
+        self.gun_kick = 0.0
 
         # Police Riot Shield with Durability
         self.shield_up = False
@@ -443,6 +445,7 @@ class Agent:
             if self.shield_durability <= 0:
                 self.shield_up = False
                 self.shield_broken_timer = 7.0
+                world.vfx.hitstop = max(world.vfx.hitstop, 0.032)
                 world.audio.play("shield_break")
                 world.vfx.add_text(self.cx, self.y - 10, "SHIELD SHATTERED!", (95, 205, 255))
                 world.vfx.emit_sparks(self.cx + self.facing * 8, self.cy, 16, 0, math.pi, (90, 240), (140, 225, 255), gravity=260.0)
@@ -620,7 +623,8 @@ class Agent:
                         bounces=bounces if spec["kind"] in ("bullet", "plasma", "tesla") else 0,
                     )
 
-        # Recoil, shell casings, muzzle flash, screen shake
+        # Recoil, tactile weapon kickback, shell casings, muzzle flash, screen shake
+        self.gun_kick = min(4.2, 1.6 + spec["shake"] * 0.45)
         self.vx -= math.cos(ang) * spec["recoil"] * 0.32
         if not self.on_ground:
             self.vy -= math.sin(ang) * spec["recoil"] * 0.22
@@ -657,8 +661,12 @@ class Agent:
             self.heart_flash_timer = max(0.0, self.heart_flash_timer - dt)
         if self.shoot_cooldown > 0:
             self.shoot_cooldown = max(0.0, self.shoot_cooldown - dt)
+        if self.gun_kick > 0:
+            self.gun_kick = max(0.0, self.gun_kick - 30.0 * dt)
         if self.drop_thru_timer > 0:
             self.drop_thru_timer = max(0.0, self.drop_thru_timer - dt)
+        if self.jump_buffer_timer > 0:
+            self.jump_buffer_timer = max(0.0, self.jump_buffer_timer - dt)
         if self.jetpack_overboost > 0:
             self.jetpack_overboost = max(0.0, self.jetpack_overboost - dt)
 
@@ -759,32 +767,42 @@ class Agent:
             elif self.vx > target_vx:
                 self.vx = max(target_vx, self.vx - accel * dt)
 
-            # Coyote time & Air jump reset
+            # Coyote time (120ms), Jump Buffering (120ms) & Variable Jump Height!
             if self.on_ground:
-                self.coyote_timer = 0.10
+                self.coyote_timer = 0.12
                 max_aj = 2 if self.power_active("double_jump") else (1 if self.has_power("double_jump") else 0)
                 self.air_jumps_left = max_aj
             else:
                 self.coyote_timer = max(0.0, self.coyote_timer - dt)
 
-            # Drop through one-way catwalks (Down + Jump)
             if inp.get("jump_pressed"):
-                if inp.get("down") and self.on_ground and not self.crawling:
-                    # Check if standing on one-way tile (tile 2) and not solid tile
+                self.jump_buffer_timer = 0.12
+
+            # Variable jump height cut when Jump key is released early while rising
+            if inp.get("jump_released") and self.vy < -68.0 and not self.jetpack_active:
+                self.vy *= 0.56
+
+            # Execute buffered jump or drop through one-way catwalks (Down + Jump)
+            if self.jump_buffer_timer > 0:
+                if inp.get("down") and self.on_ground and not self.crawling and inp.get("jump_pressed"):
                     if room.standing_on_oneway_only(self.rect):
                         self.drop_thru_timer = 0.20
                         self.on_ground = False
                         self.y += 2.0
+                        self.jump_buffer_timer = 0.0
                     else:
                         self._do_jump(room, world, False)
+                        self.jump_buffer_timer = 0.0
                 elif self.coyote_timer > 0:
                     if self.crawling and self.can_stand_up(room):
                         self.set_crawl(False, room)
                     if not self.crawling:
                         self._do_jump(room, world, False)
-                elif self.air_jumps_left > 0 and not self.crawling:
+                        self.jump_buffer_timer = 0.0
+                elif inp.get("jump_pressed") and self.air_jumps_left > 0 and not self.crawling:
                     self.air_jumps_left -= 1
                     self._do_jump(room, world, True)
+                    self.jump_buffer_timer = 0.0
 
             # Jetpack Thrust (limited fuel!)
             self.jetpack_active = False
@@ -927,27 +945,22 @@ class Agent:
             spr = pygame.transform.flip(spr, True, False)
 
         if self.hit_flash_timer > 0:
-            spr = white_flash_copy(spr)
+            spr = assets.get_flash_sprite(spr)
         elif self.camo_timer > 0:
             spr = spr.copy()
             spr.set_alpha(75 if is_local else 34)
 
         surf.blit(spr, (draw_x, draw_y))
 
-        # Draw aimed Weapon
+        # Draw aimed Weapon (using cached quantized rotation + smooth recoil kickback!)
         wid = "pistol" if self.shield_up else self.current_weapon
-        gun_base = assets.guns.get(wid, assets.guns["carbine"])
-        deg = -math.degrees(self.aim_angle)
-        if self.facing < 0:
-            gun_flipped = pygame.transform.flip(gun_base, False, True)
-            gun_rot = pygame.transform.rotate(gun_flipped, deg)
-        else:
-            gun_rot = pygame.transform.rotate(gun_base, deg)
+        gun_rot = assets.get_rotated_gun(wid, self.aim_angle, self.facing)
         if self.camo_timer > 0:
             gun_rot = gun_rot.copy()
             gun_rot.set_alpha(75 if is_local else 30)
-        gx = int(self.cx - cam_x + math.cos(self.aim_angle) * 4 - gun_rot.get_width() // 2)
-        gy = int((self.y + 5 if self.crawling else self.cy) - cam_y + math.sin(self.aim_angle) * 3 - gun_rot.get_height() // 2)
+        reach = 4.5 - self.gun_kick
+        gx = int(self.cx - cam_x + math.cos(self.aim_angle) * reach - gun_rot.get_width() // 2)
+        gy = int((self.y + 5 if self.crawling else self.cy) - cam_y + math.sin(self.aim_angle) * (reach * 0.7) - gun_rot.get_height() // 2)
         surf.blit(gun_rot, (gx, gy))
 
         # Draw Police Riot Shield in front of agent when raised
@@ -1057,6 +1070,8 @@ class Enemy:
 
         if self.hp <= 0:
             self.alive = False
+            if self.kind in ("boss", "rpg_heavy"):
+                world.vfx.hitstop = max(world.vfx.hitstop, 0.036)
             world.vfx.emit_explosion(self.cx, self.cy, radius=38.0 if self.kind == "boss" else 19.0)
             world.audio.play("explosion" if self.kind in ("boss", "drone", "turret", "rpg_heavy") else "death", 0.8)
             if attacker_agent:
@@ -1264,7 +1279,7 @@ class Enemy:
         if self.facing < 0 and self.kind != "turret":
             spr = pygame.transform.flip(spr, True, False)
         if self.hit_flash > 0:
-            spr = white_flash_copy(spr)
+            spr = assets.get_flash_sprite(spr)
         sx = int(self.x - cam_x - 2)
         sy = int(self.y - cam_y - 2)
         surf.blit(spr, (sx, sy))

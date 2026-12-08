@@ -1,9 +1,15 @@
+# /// script
+# dependencies = [
+#  "pygame-ce",
+# ]
+# ///
 """Lutuputu Gun Game — Pygbag & Desktop Async Main Loop, Menus, Keybind Options, Multiplayer Lobby & Gameplay."""
 import asyncio
 import copy
 import math
 import random
 import sys
+import time
 import pygame
 
 from src.config import (
@@ -40,7 +46,9 @@ class LutuputuGame:
         pygame.display.set_caption(f"{GAME_TITLE} — {GAME_SUBTITLE}")
         self.screen = pygame.display.set_mode((WINDOW_W, WINDOW_H))
         self.canvas = pygame.Surface((INTERNAL_W, INTERNAL_H))
+        self.shake_buf = pygame.Surface((WINDOW_W, WINDOW_H))
         self.clock = pygame.time.Clock()
+        self.fps_ema = 60.0
 
         self.settings = Settings()
         self.assets = AssetBank()
@@ -231,6 +239,7 @@ class LutuputuGame:
             "crawl_held": keys[kb["crawl"]],
             "crawl_released": "crawl" in self.just_released_actions,
             "jump_pressed": "jump" in self.just_pressed_actions,
+            "jump_released": "jump" in self.just_released_actions,
             "jetpack": keys[kb["jetpack"]] or (self.settings.mouse_aim and mbtns[2]),
             "door_pressed": "door" in self.just_pressed_actions,
             "shield_pressed": "shield" in self.just_pressed_actions,
@@ -534,8 +543,18 @@ class LutuputuGame:
         elif self.state == "editor":
             self.editor.update(dt, pygame.key.get_pressed(), mx, my)
         elif self.state == "playing" and self.world:
+            self.world.fps_display = int(round(self.fps_ema))
+            self.world.ping_display = self.net.ping_ms if self.net.active else 0
             inp = self._collect_local_input(mx, my)
-            self.world.update(dt, inp)
+            # Sub-step physics if dt spikes > 20ms so collision & jump timing stay razor-sharp!
+            if dt > 0.021:
+                half = dt * 0.5
+                self.world.update(half, inp)
+                # Clear single-frame edge triggers for second sub-step
+                inp2 = dict(inp, jump_pressed=False, jump_released=False, crawl_pressed=False, crawl_released=False, door_pressed=False, shield_pressed=False, use_power=False, cycle_power=False, next_gun=False)
+                self.world.update(half, inp2)
+            else:
+                self.world.update(dt, inp)
             if self.world.mode == "multiplayer" and self.net.active:
                 self.net.sync_world(dt, self.world)
 
@@ -563,12 +582,17 @@ class LutuputuGame:
             elif self.state == "paused":
                 self._draw_pause_overlay(mx, my)
 
-        # Present scaled 480x270 pixel canvas onto 960x540 window with DaFluffyPotato screen-shake offset!
+        # Zero-allocation scaling onto 960x540 window with DaFluffyPotato screen-shake offset!
         ox, oy = self.vfx.get_shake_offset() if self.state == "playing" else (0, 0)
-        scaled = pygame.transform.scale(self.canvas, self.screen.get_size())
-        if ox != 0 or oy != 0:
+        win_size = self.screen.get_size()
+        if ox == 0 and oy == 0:
+            pygame.transform.scale(self.canvas, win_size, self.screen)
+        else:
+            if self.shake_buf.get_size() != win_size:
+                self.shake_buf = pygame.Surface(win_size)
+            pygame.transform.scale(self.canvas, win_size, self.shake_buf)
             self.screen.fill((8, 10, 18))
-        self.screen.blit(scaled, (ox * 2, oy * 2))
+            self.screen.blit(self.shake_buf, (ox * 2, oy * 2))
         pygame.display.flip()
 
     def _draw_title_header(self):
@@ -881,15 +905,28 @@ class LutuputuGame:
         self.ui_buttons.append((r_menu, "quit_to_menu"))
 
     async def run(self):
+        last_t = time.perf_counter()
         while self.running:
-            dt = min(0.05, self.clock.tick(FPS) / 1000.0)
+            if IS_WEB:
+                # Sync directly to browser requestAnimationFrame via asyncio.sleep(0) with zero busy-wait stutter!
+                now = time.perf_counter()
+                raw_dt = now - last_t
+                last_t = now
+            else:
+                raw_dt = self.clock.tick(FPS) / 1000.0
+
+            if raw_dt > 0.001:
+                inst_fps = min(240.0, 1.0 / raw_dt)
+                self.fps_ema = self.fps_ema * 0.90 + inst_fps * 0.10
+            dt = max(0.002, min(0.045, raw_dt))
+
             mx, my = self._screen_to_canvas(pygame.mouse.get_pos())
             self.handle_events(mx, my)
             if not self.running:
                 break
             self.update(dt, mx, my)
             self.draw(mx, my)
-            # Mandatory Pygbag yield to browser event loop every frame!
+            # Mandatory Pygbag yield to browser requestAnimationFrame every frame!
             await asyncio.sleep(0)
         self.net.close()
         pygame.quit()

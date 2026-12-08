@@ -205,12 +205,14 @@ function show_infobox() {
         }
 
         #infobox {
-            position: fixed; /* center relative to viewport */
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
             background: #101421; border: 2px solid #00e4ff; border-radius: 6px; box-shadow: 0 0 24px rgba(0,228,255,0.35);
             color: #00e4ff; font-family: Consolas, monospace; letter-spacing: 1px;
             font-weight: bold;
             padding: 12px 24px;
- /*           display: none; */
             z-index: 999999;
         }
         div.emscripten { text-align: center; }
@@ -284,7 +286,7 @@ function show_infobox() {
 */
     </script>
 
-    <script src="{{cookiecutter.cdn}}/browserfs.min.js"></script>
+    <script src="https://pygame-web.github.io/archives/0.9/browserfs.min.js"></script>
 
     <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 </head>

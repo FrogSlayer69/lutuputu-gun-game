@@ -50,6 +50,22 @@ class Room:
 
         self.emp_disabled_timer = 0.0
         self.door_flash = {}  # door_id -> flash timer
+        self._tile_surface = None
+
+    def get_tile_surface(self, assets):
+        """Pre-bake static room tilemap onto one SRCALPHA surface for 1-blit 60-144 FPS WASM rendering."""
+        if self._tile_surface is None:
+            surf = pygame.Surface((self.pixel_w, self.pixel_h), pygame.SRCALPHA)
+            tiles = assets.tiles
+            for ty in range(self.rows):
+                row = self.grid[ty]
+                py = ty * TILE_SIZE
+                for tx in range(self.cols):
+                    t = row[tx]
+                    if t in tiles:
+                        surf.blit(tiles[t], (tx * TILE_SIZE, py))
+            self._tile_surface = surf
+        return self._tile_surface
 
     def tile_at(self, tx, ty):
         if tx < 0 or ty < 0 or tx >= self.cols or ty >= self.rows:
@@ -171,6 +187,8 @@ class CombatWorld:
         self.victory = False
         self.winner_name = ""
         self.net_events_out = []  # queued discrete events for multiplayer sync
+        self.fps_display = 60
+        self.ping_display = 0
 
         # Spawn Singleplayer enemies
         for r_data in level_data["rooms"]:
@@ -681,6 +699,13 @@ class CombatWorld:
             self.vfx.update(dt)
             return
 
+        # Crisp micro-hitstop on heavy impacts (sparks/shake still animate smoothly!)
+        if self.vfx.hitstop > 0 and self.mode != "multiplayer":
+            self.vfx.hitstop = max(0.0, self.vfx.hitstop - dt)
+            if self.vfx.shake_trauma > 0:
+                self.vfx.shake_trauma = max(0.0, self.vfx.shake_trauma - 18.0 * dt)
+            return
+
         # Update rooms (EMP timers, pickup respawns, security lasers)
         for rid, room in self.rooms.items():
             if room.emp_disabled_timer > 0 and room.emp_disabled_timer < 900:
@@ -947,16 +972,9 @@ class CombatWorld:
         # 2. MI3 Doors, Security Terminals, Exit Doors
         self._draw_doors_and_terminals(surf, room, la, cx, cy)
 
-        # 3. Tilemap
-        x0 = max(0, cx // TILE_SIZE)
-        x1 = min(room.cols - 1, (cx + INTERNAL_W) // TILE_SIZE + 1)
-        y0 = max(0, cy // TILE_SIZE)
-        y1 = min(room.rows - 1, (cy + INTERNAL_H) // TILE_SIZE + 1)
-        for ty in range(y0, y1 + 1):
-            for tx in range(x0, x1 + 1):
-                t = room.grid[ty][tx]
-                if t in self.assets.tiles:
-                    surf.blit(self.assets.tiles[t], (tx * TILE_SIZE - cx, ty * TILE_SIZE - cy))
+        # 3. Single-Blit Pre-Baked Room Tilemap!
+        tile_layer = room.get_tile_surface(self.assets)
+        surf.blit(tile_layer, (0, 0), area=pygame.Rect(cx, cy, INTERNAL_W, INTERNAL_H))
 
         # 4. Security Lasers
         if room.emp_disabled_timer <= 0:
@@ -1037,36 +1055,13 @@ class CombatWorld:
         self.draw_hud(surf, la, room)
 
     def _draw_background(self, surf, room, cx, cy):
-        if room.theme == "rooftop":
-            surf.fill((14, 18, 34))
-            # Parallax city skyscraper skyline
-            for i in range(14):
-                bx = ((i * 58 - int(cx * 0.22)) % (INTERNAL_W + 80)) - 40
-                bh = 75 + (i * 37) % 95
-                by = INTERNAL_H - bh
-                pygame.draw.rect(surf, (22, 29, 52), (bx, by, 42, bh))
-                for wy in range(by + 8, INTERNAL_H - 12, 12):
-                    for wx in range(bx + 6, bx + 34, 10):
-                        if (wx + wy + i) % 3 != 0:
-                            surf.fill((255, 215, 110) if (wx + i) % 5 == 0 else (75, 145, 215), (wx, wy, 4, 5))
-        elif room.theme == "vault":
-            surf.fill((12, 16, 26))
-            # Server racks with blinking telemetry LEDs
-            for gx in range(-int(cx * 0.45) % 64, INTERNAL_W + 64, 64):
-                pygame.draw.rect(surf, (20, 27, 42), (gx, 24, 36, INTERNAL_H - 36))
-                pygame.draw.rect(surf, (34, 46, 70), (gx, 24, 36, INTERNAL_H - 36), 1)
-                for ly in range(36, INTERNAL_H - 28, 16):
-                    on = (int(self.clock_time * 4) + gx + ly) % 3 == 0
-                    col = (0, 230, 255) if on else (35, 65, 90)
-                    surf.fill(col, (gx + 6, ly, 8, 3))
-                    surf.fill((255, 75, 95) if not on else (45, 75, 95), (gx + 20, ly, 6, 3))
-        else:
-            surf.fill((15, 19, 30))
-            # Industrial spy facility pillars & ceiling lights
-            for gx in range(-int(cx * 0.4) % 72, INTERNAL_W + 72, 72):
-                pygame.draw.rect(surf, (23, 29, 45), (gx, 0, 22, INTERNAL_H))
-                pygame.draw.line(surf, (35, 44, 66), (gx + 21, 0), (gx + 21, INTERNAL_H))
-                pygame.draw.rect(surf, (175, 225, 255), (gx + 28, 18, 22, 3))
+        strip = self.assets.get_parallax_strip(room.theme, INTERNAL_H)
+        sw = strip.get_width()
+        factor = 0.22 if room.theme == "rooftop" else 0.40
+        off = -(int(cx * factor) % sw)
+        surf.blit(strip, (off, 0))
+        if off + sw < INTERNAL_W:
+            surf.blit(strip, (off + sw, 0))
 
     def _draw_doors_and_terminals(self, surf, room, la, cx, cy):
         door_key = self.settings.key_name("door")
@@ -1229,6 +1224,10 @@ class CombatWorld:
         # Multiplayer Scoreboard strip or Singleplayer Enemies/Score counter
         if self.mode == "multiplayer":
             sy = 40
+            if self.ping_display > 0:
+                pcol = PALETTE["ui_green"] if self.ping_display < 60 else PALETTE["ui_gold"]
+                self.assets.draw_text(surf, f"{self.fps_display}FPS | PING:{self.ping_display}ms", INTERNAL_W - 6, sy, pcol, size="sm", right=True)
+                sy += 11
             for ag in sorted(self.agents.values(), key=lambda a: (-a.lives, -a.kills)):
                 col = ag.color if ag.lives > 0 else PALETTE["muted"]
                 txt = f"{ag.name[:7]} ♥{ag.hp / 2:.1f} L:{ag.lives} K:{ag.kills}"
@@ -1236,7 +1235,7 @@ class CombatWorld:
                 sy += 11
         else:
             rem_enemies = sum(1 for e in self.enemies if e.alive)
-            self.assets.draw_text(surf, f"SCORE:{la.score}  HOSTILES:{rem_enemies}", INTERNAL_W - 6, 40, PALETTE["ui_gold"], size="sm", right=True)
+            self.assets.draw_text(surf, f"SCORE:{la.score}  HOSTILES:{rem_enemies}  {self.fps_display}FPS", INTERNAL_W - 6, 40, PALETTE["ui_gold"], size="sm", right=True)
 
         # Killfeed notifications
         ky = INTERNAL_H - 42

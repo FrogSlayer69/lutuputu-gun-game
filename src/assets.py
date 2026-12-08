@@ -50,9 +50,79 @@ class AssetBank:
         self.tiles = self._build_tiles()
         self.shields = self._build_shields()
         self.guns = self._build_guns()
+        self._gun_rot_cache = {}
+        self._flash_cache = {}
+        self._bg_cache = {}
         self.agent_cache = {}
         self.enemy_sprites = self._build_enemies()
         self.pickups = self._build_pickups()
+
+    def get_rotated_gun(self, wid, aim_angle_rad, facing):
+        """Quantized 5-degree cached weapon rotation to eliminate per-frame Surface allocations."""
+        deg_bucket = int(round(-math.degrees(aim_angle_rad) / 5.0)) * 5
+        flip = facing < 0
+        key = (wid, deg_bucket, flip)
+        cached = self._gun_rot_cache.get(key)
+        if cached is None:
+            if len(self._gun_rot_cache) > 1400:
+                self._gun_rot_cache.clear()
+            base = self.guns.get(wid, self.guns["carbine"])
+            if flip:
+                base = pygame.transform.flip(base, False, True)
+            cached = pygame.transform.rotate(base, deg_bucket)
+            self._gun_rot_cache[key] = cached
+        return cached
+
+    def get_flash_sprite(self, surf):
+        """Cached white hit-flash silhouette sprite."""
+        key = id(surf)
+        res = self._flash_cache.get(key)
+        if res is None:
+            if len(self._flash_cache) > 256:
+                self._flash_cache.clear()
+            res = white_flash_copy(surf)
+            self._flash_cache[key] = res
+        return res
+
+    def get_parallax_strip(self, theme, height=270):
+        """Pre-baked seamless parallax background strip for fast 2-blit room backgrounds."""
+        surf = self._bg_cache.get(theme)
+        if surf is not None:
+            return surf
+        if theme == "rooftop":
+            w = 560
+            surf = pygame.Surface((w, height))
+            surf.fill((14, 18, 34))
+            for i in range(10):
+                bx = i * 56 + 6
+                bh = 78 + (i * 37) % 96
+                by = height - bh
+                pygame.draw.rect(surf, (22, 29, 52), (bx, by, 42, bh))
+                for wy in range(by + 8, height - 12, 12):
+                    for wx in range(bx + 6, bx + 34, 10):
+                        if (wx + wy + i) % 3 != 0:
+                            surf.fill((255, 215, 110) if (wx + i) % 5 == 0 else (75, 145, 215), (wx, wy, 4, 5))
+        elif theme == "vault":
+            w = 512
+            surf = pygame.Surface((w, height))
+            surf.fill((12, 16, 26))
+            for gx in range(0, w, 64):
+                pygame.draw.rect(surf, (20, 27, 42), (gx + 8, 24, 36, height - 36))
+                pygame.draw.rect(surf, (34, 46, 70), (gx + 8, 24, 36, height - 36), 1)
+                for ly in range(36, height - 28, 16):
+                    on = ((gx + ly) // 16) % 2 == 0
+                    surf.fill((0, 220, 248) if on else (35, 65, 90), (gx + 14, ly, 8, 3))
+                    surf.fill((255, 75, 95) if not on else (45, 75, 95), (gx + 28, ly, 6, 3))
+        else:
+            w = 504
+            surf = pygame.Surface((w, height))
+            surf.fill((15, 19, 30))
+            for gx in range(0, w, 72):
+                pygame.draw.rect(surf, (23, 29, 45), (gx, 0, 22, height))
+                pygame.draw.line(surf, (35, 44, 66), (gx + 21, 0), (gx + 21, height))
+                pygame.draw.rect(surf, (175, 225, 255), (gx + 28, 18, 22, 3))
+        self._bg_cache[theme] = surf
+        return surf
 
     def draw_text(self, surf, text, x, y, color=(245, 248, 255), size="sm", center=False, right=False, shadow=True):
         key = (text, color, size, shadow)

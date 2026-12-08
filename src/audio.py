@@ -1,27 +1,42 @@
-"""Pure-Python procedural arcade & spy synth audio engine (Desktop + Pygbag WASM)."""
+"""Zero-dependency fast LUT arcade & spy synth audio engine (Desktop + Pygbag WASM)."""
 import io
 import math
 import random
 import struct
-import wave
 import pygame
 
 
 def _make_wav_bytes(samples, sample_rate=22050):
-    """Pack float samples [-1..1] into a 16-bit mono PCM WAV buffer."""
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
-        clamped = [max(-32767, min(32767, int(s * 32767))) for s in samples]
-        wf.writeframes(struct.pack(f"<{len(clamped)}h", *clamped))
-    buf.seek(0)
-    return buf
+    """Pack float samples [-1..1] into a 44-byte RIFF 16-bit mono PCM WAV buffer without importing `wave`."""
+    clamped = [max(-32767, min(32767, int(s * 32767))) for s in samples]
+    pcm_data = struct.pack(f"<{len(clamped)}h", *clamped)
+    data_size = len(pcm_data)
+    byte_rate = sample_rate * 2  # mono * 2 bytes
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + data_size,
+        b"WAVE",
+        b"fmt ",
+        16,           # PCM chunk size
+        1,            # AudioFormat = 1 (PCM)
+        1,            # NumChannels = 1 (Mono)
+        sample_rate,  # SampleRate
+        byte_rate,    # ByteRate
+        2,            # BlockAlign
+        16,           # BitsPerSample
+        b"data",
+        data_size,
+    )
+    return io.BytesIO(header + pcm_data)
+
+
+# Precomputed 256-entry sine LUT for sub-20ms startup synthesis in WebAssembly
+_SIN_LUT = [math.sin(i * math.tau / 256.0) for i in range(256)]
 
 
 class SoundManager:
-    """Synthesizes punchy retro Contra + Mission Impossible SFX and looping music."""
+    """Synthesizes punchy retro Contra + Mission Impossible SFX and looping music with LUT speed."""
 
     def __init__(self, settings):
         self.settings = settings
@@ -48,26 +63,33 @@ class SoundManager:
         n = max(1, int(sr * duration))
         if freq_end is None:
             freq_end = freq_start
-        out = []
+        out = [0.0] * n
         phase = 0.0
+        inv_sr = 1.0 / sr
+        attack_inv = 1.0 / max(1, int(sr * 0.003))
         rng = random.Random(42 + int(freq_start * 10))
+        lut = _SIN_LUT
+        df = freq_end - freq_start
+
         for i in range(n):
             t = i / n
-            env = ((1.0 - t) ** decay) * min(1.0, i / max(1, int(sr * 0.003)))
-            freq = freq_start + (freq_end - freq_start) * t
-            phase += (2.0 * math.pi * freq) / sr
+            att = i * attack_inv
+            if att > 1.0:
+                att = 1.0
+            env = ((1.0 - t) ** decay) * att
+            freq = freq_start + df * t
+            phase = (phase + freq * inv_sr) % 1.0
             if wave_type == "square":
-                val = 1.0 if math.sin(phase) >= 0 else -1.0
+                val = 1.0 if phase < 0.5 else -1.0
             elif wave_type == "saw":
-                val = 2.0 * ((phase / (2.0 * math.pi)) % 1.0) - 1.0
+                val = 2.0 * phase - 1.0
             elif wave_type == "tri":
-                p = (phase / (2.0 * math.pi)) % 1.0
-                val = 4.0 * abs(p - 0.5) - 1.0
+                val = 4.0 * abs(phase - 0.5) - 1.0
             else:
-                val = math.sin(phase)
+                val = lut[int(phase * 256.0) & 255]
             if noise > 0.0:
-                val = val * (1.0 - noise) + (rng.uniform(-1.0, 1.0)) * noise
-            out.append(val * env * vol)
+                val = val * (1.0 - noise) + (rng.random() * 2.0 - 1.0) * noise
+            out[i] = val * env * vol
         return out
 
     def _register(self, name, samples):
@@ -79,10 +101,10 @@ class SoundManager:
             pass
 
     def _build_music_loop(self):
-        """Synthesize a catchy 5/4 -> 4/4 spy-action Contra chiptune loop (~9.6s)."""
+        """Fast LUT-synthesized 5/4 -> 4/4 spy-action Contra chiptune loop (~9.6s)."""
         sr = 22050
-        step_dur = 0.15  # 16th/8th pulse
-        # Spy riff bass pattern (G minor / C minor spy groove, 64 steps = 9.6s)
+        inv_sr = 1.0 / sr
+        step_dur = 0.15
         bass_notes = [
             98.0, 0, 98.0, 0, 98.0, 116.5, 0, 123.5,
             98.0, 0, 98.0, 0, 87.3, 0, 92.5, 0,
@@ -104,43 +126,46 @@ class SoundManager:
             587.3, 0, 523.3, 0, 466.2, 392.0, 370.0, 0,
         ]
         step_samples = int(sr * step_dur)
+        inv_step = 1.0 / step_samples
         total = step_samples * len(bass_notes)
         track = [0.0] * total
         rng = random.Random(777)
+        lut = _SIN_LUT
 
         b_phase = 0.0
         l_phase = 0.0
         for idx in range(len(bass_notes)):
-            bf = bass_notes[idx]
-            lf = lead_notes[idx]
+            bf = bass_notes[idx] * inv_sr
+            lf = lead_notes[idx] * inv_sr
             offset = idx * step_samples
             kick = (idx % 4 == 0)
             snare = (idx % 4 == 2)
             hat = (idx % 2 == 1)
+            k_phase = 0.0
             for i in range(step_samples):
-                t = i / step_samples
+                t = i * inv_step
                 val = 0.0
-                if bf > 0:
-                    b_phase += (2.0 * math.pi * bf) / sr
-                    b_env = (1.0 - t * 0.75)
-                    b_wave = 2.0 * ((b_phase / (2.0 * math.pi)) % 1.0) - 1.0
-                    val += b_wave * b_env * 0.20
-                if lf > 0:
-                    l_phase += (2.0 * math.pi * lf) / sr
-                    l_env = (1.0 - t * 0.65)
-                    l_wave = 1.0 if math.sin(l_phase) >= 0 else -1.0
-                    val += l_wave * l_env * 0.11
+                if bf > 0.0:
+                    b_phase = (b_phase + bf) % 1.0
+                    val += (2.0 * b_phase - 1.0) * (1.0 - t * 0.75) * 0.20
+                if lf > 0.0:
+                    l_phase = (l_phase + lf) % 1.0
+                    val += (1.0 if l_phase < 0.5 else -1.0) * (1.0 - t * 0.65) * 0.11
                 if kick and t < 0.45:
-                    kt = t / 0.45
-                    kf = 135.0 * (1.0 - kt * 0.72)
-                    val += math.sin(2.0 * math.pi * kf * (i / sr)) * (1.0 - kt) * 0.24
+                    kt = t * 2.222
+                    k_phase = (k_phase + (135.0 * (1.0 - kt * 0.72)) * inv_sr) % 1.0
+                    val += lut[int(k_phase * 256.0) & 255] * (1.0 - kt) * 0.24
                 if snare and t < 0.35:
-                    st = t / 0.35
-                    val += rng.uniform(-1.0, 1.0) * ((1.0 - st) ** 1.8) * 0.14
+                    st = 1.0 - t * 2.857
+                    val += (rng.random() * 2.0 - 1.0) * (st * st) * 0.14
                 if hat and t < 0.15:
-                    ht = t / 0.15
-                    val += rng.uniform(-1.0, 1.0) * ((1.0 - ht) ** 2.2) * 0.05
-                track[offset + i] = max(-0.85, min(0.85, val))
+                    ht = 1.0 - t * 6.666
+                    val += (rng.random() * 2.0 - 1.0) * (ht * ht) * 0.05
+                if val > 0.85:
+                    val = 0.85
+                elif val < -0.85:
+                    val = -0.85
+                track[offset + i] = val
         return track
 
     def _build_all_sounds(self):
@@ -190,16 +215,14 @@ class SoundManager:
             + self._tone(0.10, 784, 784, "square", vol=0.42)
             + self._tone(0.24, 1046, 1046, "square", vol=0.48),
         )
-        try:
-            music_samples = self._build_music_loop()
-            self.music_sound = pygame.mixer.Sound(file=_make_wav_bytes(music_samples))
-        except Exception:
-            self.music_sound = None
 
     def start_music(self):
-        if not self.enabled or not self.music_sound:
+        if not self.enabled:
             return
         try:
+            # Synthesize music lazily on first user gesture so initial WASM boot is near-instant!
+            if self.music_sound is None:
+                self.music_sound = pygame.mixer.Sound(file=_make_wav_bytes(self._build_music_loop()))
             if self.music_channel is None or not self.music_channel.get_busy():
                 self.music_channel = pygame.mixer.Channel(0)
                 self.music_sound.set_volume(max(0.0, min(1.0, self.settings.music_volume)))
