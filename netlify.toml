@@ -2,7 +2,7 @@
 
 [build]
   publish = "build/web"
-  command = "pip install pygame-ce pygbag && python -m pygbag --build --width 960 --height 540 --ume_block 0 --template custom.tmpl --title \"Lutuputu Gun Game\" main.py"
+  command = "python -m pygbag --build --width 960 --height 540 --ume_block 0 --template custom.tmpl --title \"Lutuputu Gun Game\" main.py"
   environment = { PYTHON_VERSION = "3.12" }
 
 [[headers]]
