@@ -22,6 +22,7 @@ class LevelEditor:
     ]
 
     ENEMY_TYPES = ["guard", "shield_guard", "sniper", "drone", "turret", "rpg_heavy", "boss"]
+    THEMES = ["jungle", "sea", "facility", "vault", "rooftop", "bunker"]
 
     def __init__(self, assets, audio):
         self.assets = assets
@@ -117,6 +118,12 @@ class LevelEditor:
                     elif act == "sub_next":
                         self.cycle_sub_item(1)
                         return None
+                    elif act == "theme":
+                        cur_t = self.cur_room.get("theme", "jungle")
+                        nxt_t = self.THEMES[(self.THEMES.index(cur_t) + 1) % len(self.THEMES)] if cur_t in self.THEMES else "jungle"
+                        self.cur_room["theme"] = nxt_t
+                        self.set_status(f"ROOM THEME: {nxt_t.upper()} (WITH MINI PEOPLE!)")
+                        return None
                     elif act == "save":
                         save_custom_level(self.level)
                         self.set_status(f"SAVED '{self.level['name']}' TO CAMPAIGN & MP!")
@@ -158,14 +165,15 @@ class LevelEditor:
             return
 
         tname = self.TOOLS[self.tool_idx][0]
+        cur_theme = room.get("theme", "facility")
         if tname == "wall":
-            room["grid"][ty][tx] = 1
+            room["grid"][ty][tx] = 6 if cur_theme == "jungle" else (8 if cur_theme == "sea" else 1)
         elif tname == "catwalk":
-            room["grid"][ty][tx] = 2
+            room["grid"][ty][tx] = 9 if cur_theme in ("jungle", "sea") else 2
         elif tname == "vent":
             room["grid"][ty][tx] = 3
         elif tname == "spikes":
-            room["grid"][ty][tx] = 4
+            room["grid"][ty][tx] = 10 if cur_theme in ("jungle", "sea") else 4
         elif tname == "door":
             if len(self.level["rooms"]) < 2:
                 self.add_room()
@@ -313,7 +321,8 @@ class LevelEditor:
                 self.assets.draw_text(surf, pk["sub"][:5].upper(), int(pk["x"] - cx + 7), int(pk["y"] - cy - 5), PALETTE["ui_gold"], center=True)
 
         for e in room["enemies"]:
-            spr = self.assets.enemy_sprites.get(e["kind"], self.assets.enemy_sprites["guard"])[0]
+            pack = self.assets.enemy_sprites.get(e["kind"], self.assets.enemy_sprites["guard"])
+            spr = pack["r"][0] if isinstance(pack, dict) else pack[0]
             surf.blit(spr, (int(e["x"] - cx), int(e["y"] - cy)))
 
         for sx, sy in room["spawns"]:
@@ -369,10 +378,11 @@ class LevelEditor:
         self.buttons.append((r_add, "add_room"))
 
         actions = [
-            ("TEST PLAY", "test", (30, 95, 58), PALETTE["ui_green"], 264, 60),
-            ("SAVE", "save", (32, 68, 108), PALETTE["ui_accent"], 328, 44),
-            ("RESET", "clear", (78, 38, 46), PALETTE["ui_red"], 376, 46),
-            ("MENU", "menu", (42, 48, 68), PALETTE["white"], 426, 50),
+            (f"BG:{room.get('theme','jungle')[:4].upper()}", "theme", (38, 62, 46), PALETTE["ui_gold"], 212, 54),
+            ("TEST", "test", (30, 95, 58), PALETTE["ui_green"], 270, 48),
+            ("SAVE", "save", (32, 68, 108), PALETTE["ui_accent"], 322, 46),
+            ("RESET", "clear", (78, 38, 46), PALETTE["ui_red"], 372, 48),
+            ("MENU", "menu", (42, 48, 68), PALETTE["white"], 424, 52),
         ]
         for lbl, act, bg, fg, ax, aw in actions:
             r = pygame.Rect(ax, 18, aw, 14)

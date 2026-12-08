@@ -163,17 +163,6 @@ config = {
 
 function show_infobox() {
     infobox.style.display = "block";
-
-    // Measure box
-    const w = infobox.offsetWidth;
-    const h = infobox.offsetHeight;
-
-    // Center in viewport
-    const left = (window.innerWidth - w) / 2;
-    const top = (window.innerHeight - h) / 2;
-
-    infobox.style.left = left + "px";
-    infobox.style.top = top + "px";
 }
 
 </script>
@@ -204,15 +193,21 @@ function show_infobox() {
             width: 300px;
         }
 
+        #transfer {
+            display: none !important;
+        }
+
         #infobox {
             position: fixed;
-            top: 50%;
-            left: 50%;
-            transform: translate(-50%, -50%);
-            background: #101421; border: 2px solid #00e4ff; border-radius: 6px; box-shadow: 0 0 24px rgba(0,228,255,0.35);
-            color: #00e4ff; font-family: Consolas, monospace; letter-spacing: 1px;
+            top: 50% !important;
+            left: 50% !important;
+            transform: translate(-50%, -50%) !important;
+            text-align: center;
+            background: #101421; border: 2px solid #00e4ff; border-radius: 8px; box-shadow: 0 0 28px rgba(0,228,255,0.38);
+            color: #00e4ff; font-family: Consolas, monospace; letter-spacing: 1.5px;
+            font-size: 15px;
             font-weight: bold;
-            padding: 12px 24px;
+            padding: 16px 28px;
             z-index: 999999;
         }
         div.emscripten { text-align: center; }
@@ -221,7 +216,7 @@ function show_infobox() {
 
         /* the canvas *must not* have any border or padding, or mouse coords will be wrong */
         /* average size of droid screen 470dp x 320dp  */
-        canvas.emscripten { image-rendering: pixelated; image-rendering: crisp-edges;
+        canvas.emscripten { image-rendering: pixelated; image-rendering: crisp-edges; cursor: none;
             border: 0px none;
             background-color: transparent;
             width: 100%;

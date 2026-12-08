@@ -1,11 +1,18 @@
-"""Procedural pixel-art sprites, outlines, Minecraft hearts, weapons, tiles, and crisp text."""
+"""High-clarity pixel-art AssetBank:
+- Loads packed CC0 Kenney Jungle, Sea, Foliage & Mini-People atlas (`gfx/cc0_sprites.png`).
+- Crisp 960x540 outlined pixel text queue (pixelated look, razor-sharp readability!).
+- High-visibility Neon Tactical Mouse Cursor.
+- Smooth 6-frame run, idle-breathe, athletic jump, dedicated Jetpack flight, and 4-frame crawl animations aligned flush to the ground!
+"""
+import json
 import math
+import os
 import pygame
-from src.config import TILE_SIZE
+from src.config import TILE_SIZE, INTERNAL_W, INTERNAL_H
 
 
 def add_pixel_outline(surf, outline_color=(10, 12, 20)):
-    """DaFluffyPotato 1px crisp dark pixel outline around any colorkey/SRCALPHA sprite."""
+    """1px crisp dark pixel outline around any SRCALPHA sprite."""
     w, h = surf.get_size()
     out = pygame.Surface((w + 2, h + 2), pygame.SRCALPHA)
     mask = pygame.mask.from_surface(surf)
@@ -23,9 +30,8 @@ def white_flash_copy(surf):
 
 
 class AssetBank:
-    """Generates and caches all crisp pixel-art sprites, fonts, hearts, shields, guns, and tiles."""
+    """Generates and caches all crisp pixel-art sprites, CC0 tiles/NPCs, high-clarity text, and neon cursor."""
 
-    # 9x9 Minecraft pixel heart template
     HEART_GRID = [
         ".BB...BB.",
         "BRRB.BRRB",
@@ -40,25 +46,137 @@ class AssetBank:
 
     def __init__(self):
         pygame.font.init()
-        self.font_sm = pygame.font.SysFont("consolas,couriernew,monospace", 10, bold=True)
-        self.font_md = pygame.font.SysFont("consolas,couriernew,monospace", 13, bold=True)
-        self.font_lg = pygame.font.SysFont("consolas,couriernew,monospace", 20, bold=True)
-        self.font_xl = pygame.font.SysFont("consolas,couriernew,monospace", 28, bold=True)
+        # High-clarity pixel-crisp fonts rendered at native 960x540 window resolution (antialias=False for pixel aesthetic!)
+        font_names = "consolas,lucida console,couriernew,monospace"
+        self.font_sm = pygame.font.SysFont(font_names, 14, bold=True)
+        self.font_md = pygame.font.SysFont(font_names, 19, bold=True)
+        self.font_lg = pygame.font.SysFont(font_names, 28, bold=True)
+        self.font_xl = pygame.font.SysFont(font_names, 42, bold=True)
         self._text_cache = {}
+        self._text_queue = []
 
+        self.cc0 = self._load_cc0_atlas()
         self.hearts = self._build_hearts()
         self.tiles = self._build_tiles()
         self.shields = self._build_shields()
         self.guns = self._build_guns()
         self._gun_rot_cache = {}
-        self._flash_cache = {}
         self._bg_cache = {}
         self.agent_cache = {}
         self.enemy_sprites = self._build_enemies()
         self.pickups = self._build_pickups()
+        self.mini_people = self._build_mini_people()
 
+    def _load_cc0_atlas(self):
+        sprites = {}
+        atlas_path = os.path.join("gfx", "cc0_sprites.png")
+        meta_path = os.path.join("gfx", "cc0_meta.json")
+        try:
+            if os.path.exists(atlas_path) and os.path.exists(meta_path):
+                atlas = pygame.image.load(atlas_path).convert_alpha()
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                for key, (x, y, w, h) in meta.items():
+                    sub = pygame.Surface((w, h), pygame.SRCALPHA)
+                    sub.blit(atlas, (0, 0), area=pygame.Rect(x, y, w, h))
+                    sprites[key] = sub
+        except Exception:
+            pass
+        return sprites
+
+    # -------------------------------------------------------------------------
+    # High-Clarity 960x540 Pixel-Art Text Pass
+    # -------------------------------------------------------------------------
+    def begin_text_frame(self):
+        self._text_queue.clear()
+
+    def draw_text(self, surf, text, x, y, color=(248, 250, 255), size="sm", center=False, right=False, shadow=True):
+        """Queue text in 480x270 logical coords to be rendered razor-sharp on the 960x540 window pass!"""
+        s = str(text)
+        if not s:
+            return (0, 0)
+        rendered = self._get_rendered_text(s, tuple(color[:3]), size, shadow)
+        self._text_queue.append((rendered, float(x), float(y), center, right))
+        return (rendered.get_width() // 2, rendered.get_height() // 2)
+
+    def _get_rendered_text(self, text, color, size, shadow):
+        key = (text, color, size, shadow)
+        rendered = self._text_cache.get(key)
+        if rendered is None:
+            if len(self._text_cache) > 1200:
+                self._text_cache.clear()
+            fnt = {
+                "sm": self.font_sm,
+                "md": self.font_md,
+                "lg": self.font_lg,
+                "xl": self.font_xl,
+            }.get(size, self.font_sm)
+            # antialias=False keeps authentic crisp pixel edges while 2x resolution makes every letter effortless to read!
+            fg = fnt.render(text, False, color)
+            if shadow:
+                bg = fnt.render(text, False, (6, 8, 15))
+                box = pygame.Surface((fg.get_width() + 4, fg.get_height() + 4), pygame.SRCALPHA)
+                # Full 8-direction crisp pixel outline + drop shadow for unbeatable contrast on dark, jungle & sea maps!
+                for ox, oy in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1), (0, 2), (2, 2)):
+                    box.blit(bg, (1 + ox, 1 + oy))
+                box.blit(fg, (1, 1))
+                rendered = box
+            else:
+                rendered = fg
+            self._text_cache[key] = rendered
+        return rendered
+
+    def flush_text_layer(self, screen_surf, shake_dx=0, shake_dy=0):
+        sw, sh = screen_surf.get_size()
+        sx_scale = sw / float(INTERNAL_W)
+        sy_scale = sh / float(INTERNAL_H)
+        for rendered, lx, ly, center, right in self._text_queue:
+            px = int(lx * sx_scale) + shake_dx
+            py = int(ly * sy_scale) + shake_dy
+            if center:
+                px -= rendered.get_width() // 2
+                py -= rendered.get_height() // 2
+            elif right:
+                px -= rendered.get_width()
+            screen_surf.blit(rendered, (px, py))
+        self._text_queue.clear()
+
+    def draw_custom_cursor(self, screen_surf, in_gameplay=False, recoil=0.0):
+        """Draw ultra-visible Neon Lime-Yellow + Cyan Tactical Cursor with dark high-contrast outline."""
+        mx, my = pygame.mouse.get_pos()
+        neon = (190, 255, 35)   # High-visibility neon chartreuse-lime (stands out on dark, blue sea, AND green jungle!)
+        cyan = (0, 240, 255)
+        dark = (6, 8, 14)
+
+        if in_gameplay:
+            gap = int(6 + min(10.0, recoil * 2.5))
+            arm = 9
+            # Outer black contrast border
+            pygame.draw.circle(screen_surf, dark, (mx, my), gap + 5, 4)
+            for dx1, dy1, dx2, dy2 in (
+                (-gap - arm, 0, -gap + 1, 0),
+                (gap - 1, 0, gap + arm, 0),
+                (0, -gap - arm, 0, -gap + 1),
+                (0, gap - 1, 0, gap + arm),
+            ):
+                pygame.draw.line(screen_surf, dark, (mx + dx1, my + dy1), (mx + dx2, my + dy2), 5)
+                pygame.draw.line(screen_surf, neon, (mx + dx1, my + dy1), (mx + dx2, my + dy2), 3)
+            pygame.draw.circle(screen_surf, cyan, (mx, my), gap + 5, 2)
+            pygame.draw.circle(screen_surf, dark, (mx, my), 4)
+            pygame.draw.circle(screen_surf, (255, 80, 95), (mx, my), 2)
+        else:
+            # High-contrast pixel pointer arrow + neon target ring for menus & editor
+            pts = [(mx, my), (mx, my + 20), (mx + 5, my + 15), (mx + 10, my + 23), (mx + 14, my + 21), (mx + 9, my + 13), (mx + 16, my + 13)]
+            pygame.draw.polygon(screen_surf, dark, pts, 0)
+            pygame.draw.polygon(screen_surf, dark, pts, 4)
+            pygame.draw.polygon(screen_surf, neon, pts, 0)
+            pygame.draw.polygon(screen_surf, dark, pts, 2)
+            pygame.draw.circle(screen_surf, cyan, (mx + 2, my + 2), 3)
+
+    # -------------------------------------------------------------------------
+    # Weapon, Tile, Shield, Heart & CC0 Builders
+    # -------------------------------------------------------------------------
     def get_rotated_gun(self, wid, aim_angle_rad, facing):
-        """Quantized 5-degree cached weapon rotation to eliminate per-frame Surface allocations."""
         deg_bucket = int(round(-math.degrees(aim_angle_rad) / 5.0)) * 5
         flip = facing < 0
         key = (wid, deg_bucket, flip)
@@ -73,104 +191,13 @@ class AssetBank:
             self._gun_rot_cache[key] = cached
         return cached
 
-    def get_flash_sprite(self, surf):
-        """Cached white hit-flash silhouette sprite."""
-        key = id(surf)
-        res = self._flash_cache.get(key)
-        if res is None:
-            if len(self._flash_cache) > 256:
-                self._flash_cache.clear()
-            res = white_flash_copy(surf)
-            self._flash_cache[key] = res
-        return res
-
-    def get_parallax_strip(self, theme, height=270):
-        """Pre-baked seamless parallax background strip for fast 2-blit room backgrounds."""
-        surf = self._bg_cache.get(theme)
-        if surf is not None:
-            return surf
-        if theme == "rooftop":
-            w = 560
-            surf = pygame.Surface((w, height))
-            surf.fill((14, 18, 34))
-            for i in range(10):
-                bx = i * 56 + 6
-                bh = 78 + (i * 37) % 96
-                by = height - bh
-                pygame.draw.rect(surf, (22, 29, 52), (bx, by, 42, bh))
-                for wy in range(by + 8, height - 12, 12):
-                    for wx in range(bx + 6, bx + 34, 10):
-                        if (wx + wy + i) % 3 != 0:
-                            surf.fill((255, 215, 110) if (wx + i) % 5 == 0 else (75, 145, 215), (wx, wy, 4, 5))
-        elif theme == "vault":
-            w = 512
-            surf = pygame.Surface((w, height))
-            surf.fill((12, 16, 26))
-            for gx in range(0, w, 64):
-                pygame.draw.rect(surf, (20, 27, 42), (gx + 8, 24, 36, height - 36))
-                pygame.draw.rect(surf, (34, 46, 70), (gx + 8, 24, 36, height - 36), 1)
-                for ly in range(36, height - 28, 16):
-                    on = ((gx + ly) // 16) % 2 == 0
-                    surf.fill((0, 220, 248) if on else (35, 65, 90), (gx + 14, ly, 8, 3))
-                    surf.fill((255, 75, 95) if not on else (45, 75, 95), (gx + 28, ly, 6, 3))
-        else:
-            w = 504
-            surf = pygame.Surface((w, height))
-            surf.fill((15, 19, 30))
-            for gx in range(0, w, 72):
-                pygame.draw.rect(surf, (23, 29, 45), (gx, 0, 22, height))
-                pygame.draw.line(surf, (35, 44, 66), (gx + 21, 0), (gx + 21, height))
-                pygame.draw.rect(surf, (175, 225, 255), (gx + 28, 18, 22, 3))
-        self._bg_cache[theme] = surf
-        return surf
-
-    def draw_text(self, surf, text, x, y, color=(245, 248, 255), size="sm", center=False, right=False, shadow=True):
-        key = (text, color, size, shadow)
-        rendered = self._text_cache.get(key)
-        if rendered is None:
-            if len(self._text_cache) > 900:
-                self._text_cache.clear()
-            fnt = {
-                "sm": self.font_sm,
-                "md": self.font_md,
-                "lg": self.font_lg,
-                "xl": self.font_xl,
-            }.get(size, self.font_sm)
-            fg = fnt.render(str(text), False, color)
-            if shadow:
-                bg = fnt.render(str(text), False, (8, 10, 18))
-                box = pygame.Surface((fg.get_width() + 2, fg.get_height() + 2), pygame.SRCALPHA)
-                box.blit(bg, (1, 2))
-                box.blit(bg, (2, 1))
-                box.blit(fg, (0, 0))
-                rendered = box
-            else:
-                rendered = fg
-            self._text_cache[key] = rendered
-
-        rx = x
-        ry = y
-        if center:
-            rx = x - rendered.get_width() // 2
-            ry = y - rendered.get_height() // 2
-        elif right:
-            rx = x - rendered.get_width()
-        surf.blit(rendered, (int(rx), int(ry)))
-        return rendered.get_size()
-
     def _build_hearts(self):
-        """Build Minecraft-style full, half, empty, and white-flash pixel hearts (9x9)."""
         full = pygame.Surface((9, 9), pygame.SRCALPHA)
         half = pygame.Surface((9, 9), pygame.SRCALPHA)
         empty = pygame.Surface((9, 9), pygame.SRCALPHA)
         flash = pygame.Surface((9, 9), pygame.SRCALPHA)
-
-        border = (18, 12, 20)
-        border_flash = (255, 255, 255)
-        red = (238, 36, 58)
-        hi = (255, 190, 205)
-        dark = (54, 24, 34)
-
+        border, border_flash = (18, 12, 20), (255, 255, 255)
+        red, hi, dark = (238, 36, 58), (255, 190, 205), (54, 24, 34)
         for y, row in enumerate(self.HEART_GRID):
             for x, ch in enumerate(row):
                 if ch == ".":
@@ -185,14 +212,11 @@ class AssetBank:
                     full.set_at((x, y), col)
                     empty.set_at((x, y), dark)
                     flash.set_at((x, y), (255, 120, 135) if x >= 4 else (255, 255, 255))
-                    if x <= 4:
-                        half.set_at((x, y), col)
-                    else:
-                        half.set_at((x, y), dark)
+                    half.set_at((x, y), col if x <= 4 else dark)
         return {"full": full, "half": half, "empty": empty, "flash": flash}
 
     def _build_tiles(self):
-        """Build 16x16 MI3 tactical facility & Contra base tiles."""
+        """Build 16x16 Facility, Jungle, Sea, Pier, and Bunker tiles (integrating downloaded CC0 Kenney tiles!)."""
         tiles = {}
 
         # 1: Solid Steel/Concrete Wall
@@ -211,10 +235,9 @@ class AssetBank:
         for i in range(0, 16, 4):
             pygame.draw.polygon(t2, (238, 185, 42), [(i, 1), (i + 2, 1), (i + 1, 4), (i - 1, 4)])
         pygame.draw.line(t2, (105, 125, 155), (0, 0), (15, 0))
-        pygame.draw.line(t2, (16, 20, 30), (0, 5), (15, 5))
         tiles[2] = t2
 
-        # 3: Air Duct / Vent Frame (Solid ceiling/wall metallic duct)
+        # 3: Air Duct / Vent Frame
         t3 = pygame.Surface((TILE_SIZE, TILE_SIZE))
         t3.fill((58, 72, 92))
         pygame.draw.rect(t3, (88, 108, 132), (1, 1, 14, 14), 1)
@@ -222,7 +245,7 @@ class AssetBank:
             pygame.draw.line(t3, (34, 43, 58), (3, y), (12, y))
         tiles[3] = t3
 
-        # 4: Hazard Spikes / Electrified Floor Grate
+        # 4: Hazard Spikes
         t4 = pygame.Surface((TILE_SIZE, TILE_SIZE), pygame.SRCALPHA)
         pygame.draw.rect(t4, (45, 25, 35), (0, 12, 16, 4))
         for x in (0, 4, 8, 12):
@@ -230,7 +253,7 @@ class AssetBank:
             pygame.draw.line(t4, (255, 205, 210), (x + 2, 5), (x + 2, 9))
         tiles[4] = t4
 
-        # 5: Reinforced Brick / Bunker Exterior
+        # 5: Reinforced Brick
         t5 = pygame.Surface((TILE_SIZE, TILE_SIZE))
         t5.fill((62, 52, 58))
         pygame.draw.line(t5, (38, 30, 36), (0, 7), (15, 7))
@@ -240,19 +263,208 @@ class AssetBank:
         pygame.draw.line(t5, (86, 72, 80), (0, 0), (15, 0))
         tiles[5] = t5
 
+        # 6: CC0 Lush Jungle Grass-Topped Terrain (Solid)
+        if "grass_top" in self.cc0:
+            tiles[6] = self.cc0["grass_top"]
+        else:
+            t6 = pygame.Surface((TILE_SIZE, TILE_SIZE))
+            t6.fill((118, 76, 48))
+            pygame.draw.rect(t6, (58, 185, 76), (0, 0, 16, 5))
+            tiles[6] = t6
+
+        # 7: CC0 Deep Jungle Earth / Subsoil (Solid)
+        if "sand_fill" in self.cc0:
+            t7 = self.cc0["sand_fill"].copy()
+            t7.fill((155, 110, 78, 255), special_flags=pygame.BLEND_RGBA_MULT)
+            tiles[7] = t7
+        else:
+            t7 = pygame.Surface((TILE_SIZE, TILE_SIZE))
+            t7.fill((92, 58, 38))
+            tiles[7] = t7
+
+        # 8: CC0 Golden Coastal Beach Sand (Solid)
+        if "sand_top" in self.cc0:
+            tiles[8] = self.cc0["sand_top"]
+        else:
+            t8 = pygame.Surface((TILE_SIZE, TILE_SIZE))
+            t8.fill((228, 186, 112))
+            pygame.draw.rect(t8, (248, 218, 145), (0, 0, 16, 4))
+            tiles[8] = t8
+
+        # 9: CC0 Wooden Jungle Rope-Bridge / Sea Pier Catwalk (One-Way Platform!)
+        if "wood_plank" in self.cc0:
+            tiles[9] = self.cc0["wood_plank"]
+        else:
+            t9 = pygame.Surface((TILE_SIZE, TILE_SIZE), pygame.SRCALPHA)
+            pygame.draw.rect(t9, (148, 96, 52), (0, 0, 16, 6))
+            pygame.draw.line(t9, (198, 140, 82), (0, 0), (15, 0))
+            tiles[9] = t9
+
+        # 10: CC0 Sparkling Ocean / Sea Hazard Wave Surface
+        if "sea_wave1" in self.cc0:
+            tiles[10] = self.cc0["sea_wave1"]
+        else:
+            t10 = pygame.Surface((TILE_SIZE, TILE_SIZE), pygame.SRCALPHA)
+            pygame.draw.rect(t10, (32, 168, 235), (0, 3, 16, 13))
+            pygame.draw.line(t10, (230, 250, 255), (0, 3), (15, 3), 2)
+            tiles[10] = t10
+
         return tiles
 
+    def _build_mini_people(self):
+        """Build animated Mini-People NPC sprites (using CC0 Kenney Tiny Dungeon & Pixel Platformer Characters!)."""
+        npcs = {}
+        cc0_roles = {
+            "villager": ["npc_villager", "npc_girl"],
+            "jungle_scout": ["npc_ranger", "npc_scout"],
+            "sailor": ["npc_captain", "npc_worker"],
+            "scientist": ["npc_tech1", "npc_tech2"],
+            "astro": ["npc_astro1", "npc_astro2"],
+            "elder": ["npc_elder", "npc_villager"],
+            "crab": ["npc_crab"],
+            "butterfly": ["npc_fly1", "npc_fly2"],
+        }
+        for role, keys in cc0_roles.items():
+            frames_r = []
+            for k in keys:
+                if k in self.cc0:
+                    base = self.cc0[k]
+                    frames_r.append(base)
+                    # Add a lively 1px hop/bob frame for charming idle/walk animation!
+                    hop = pygame.Surface((base.get_width(), base.get_height() + 1), pygame.SRCALPHA)
+                    hop.blit(base, (0, 0))
+                    frames_r.append(hop)
+            if not frames_r:
+                # Procedural fallback mini-person (12x14)
+                for step in range(2):
+                    s = pygame.Surface((12, 14), pygame.SRCALPHA)
+                    pygame.draw.rect(s, (240, 195, 155), (4, 1 + step, 4, 4))
+                    pygame.draw.rect(s, (70, 185, 245), (3, 5 + step, 6, 5))
+                    pygame.draw.rect(s, (40, 50, 70), (3, 10, 2, 3))
+                    pygame.draw.rect(s, (40, 50, 70), (7, 10, 2, 3))
+                    frames_r.append(add_pixel_outline(s))
+            frames_l = [pygame.transform.flip(f, True, False) for f in frames_r]
+            npcs[role] = {"r": frames_r, "l": frames_l}
+        return npcs
+
+    def get_parallax_strip(self, theme, height=270):
+        """Pre-baked atmospheric parallax backgrounds for Jungle, Sea/Coastal, Rooftop, Vault, and Facility!"""
+        surf = self._bg_cache.get(theme)
+        if surf is not None:
+            return surf
+
+        if theme == "jungle":
+            w = 512
+            surf = pygame.Surface((w, height))
+            # Lush tropical golden-emerald sky gradient
+            for y in range(height):
+                f = y / float(height)
+                r = int(58 + 30 * (1.0 - f))
+                g = int(148 + 52 * (1.0 - f) - 45 * f)
+                b = int(175 + 45 * (1.0 - f) - 70 * f)
+                pygame.draw.line(surf, (max(20, r), max(45, g), max(40, b)), (0, y), (w, y))
+            # Sunbeams through canopy
+            for sx in (70, 220, 390):
+                pygame.draw.polygon(surf, (130, 205, 165), [(sx, 0), (sx + 28, 0), (sx + 78, height), (sx + 34, height)])
+            # Distant misty jungle mountains
+            m_pts = [(0, height)]
+            for mx in range(0, w + 32, 32):
+                mh = 115 + int(math.sin(mx * 0.03) * 24 + math.cos(mx * 0.07) * 14)
+                m_pts.append((mx, height - mh))
+            m_pts.append((w, height))
+            pygame.draw.polygon(surf, (38, 105, 82), m_pts)
+            # Midground tropical palm trees & dense jungle canopy
+            for px in range(18, w, 64):
+                trunk_h = 68 + (px * 13) % 34
+                ty = height - 32 - trunk_h
+                # Curved palm trunk
+                pygame.draw.line(surf, (86, 58, 38), (px, height - 28), (px + 5, ty), 4)
+                # Lush palm fronds
+                for ang in (-2.4, -1.8, -1.1, -0.5, -2.9, 0.1):
+                    fx = int(px + 5 + math.cos(ang) * 20)
+                    fy = int(ty + math.sin(ang) * 14 + 4)
+                    pygame.draw.line(surf, (32, 138, 72), (px + 5, ty), (fx, fy), 3)
+                    pygame.draw.line(surf, (72, 188, 92), (px + 5, ty), (fx, fy - 1), 1)
+            # Hanging jungle vines from top canopy
+            for vx in range(12, w, 40):
+                vh = 26 + (vx * 17) % 38
+                pygame.draw.line(surf, (26, 98, 54), (vx, 0), (vx + 3, vh), 2)
+                if "fern1" in self.cc0 and vx % 80 == 12:
+                    surf.blit(self.cc0["fern1"], (vx - 6, height - 48))
+            pygame.draw.rect(surf, (24, 78, 50), (0, height - 34, w, 34))
+
+        elif theme == "sea":
+            w = 512
+            surf = pygame.Surface((w, height))
+            # Crisp azure tropical ocean sky gradient
+            for y in range(175):
+                f = y / 175.0
+                col = (int(78 + 75 * f), int(178 + 52 * f), int(242 + 12 * f))
+                pygame.draw.line(surf, col, (0, y), (w, y))
+            # Bright tropical sun + reflection
+            pygame.draw.circle(surf, (255, 246, 195), (410, 48), 18)
+            pygame.draw.circle(surf, (255, 255, 235), (410, 48), 12)
+            # Fluffy pixel clouds
+            for cx_pos, cy_pos in ((55, 36), (175, 52), (305, 30), (455, 60)):
+                for ox, oy, cr in ((-12, 3, 9), (0, 0, 13), (13, 3, 10), (23, 5, 7)):
+                    pygame.draw.circle(surf, (246, 252, 255), (cx_pos + ox, cy_pos + oy), cr)
+            # Distant tropical volcano island & sailboat on the horizon (y=170)
+            pygame.draw.polygon(surf, (58, 142, 118), [(90, 172), (138, 128), (168, 145), (195, 134), (242, 172)])
+            pygame.draw.polygon(surf, (245, 250, 255), [(335, 170), (335, 150), (347, 167)])
+            pygame.draw.rect(surf, (135, 82, 52), (330, 168, 18, 4))
+            # Sparkling layered turquoise & deep blue Sea!
+            pygame.draw.rect(surf, (24, 152, 218), (0, 172, w, 34))
+            pygame.draw.rect(surf, (18, 118, 192), (0, 206, w, height - 206))
+            for wy in (176, 190, 208, 228):
+                for wx in range((wy * 7) % 36, w, 36):
+                    pygame.draw.line(surf, (175, 240, 255), (wx, wy), (wx + 14, wy), 1)
+            # Pixel seagulls in sky
+            for gx, gy in ((115, 66), (132, 58), (268, 72)):
+                pygame.draw.lines(surf, (245, 252, 255), False, [(gx - 4, gy - 2), (gx, gy + 1), (gx + 4, gy - 2)], 1)
+
+        elif theme == "rooftop":
+            w = 560
+            surf = pygame.Surface((w, height))
+            surf.fill((16, 22, 40))
+            for i in range(10):
+                bx = i * 56 + 6
+                bh = 78 + (i * 37) % 96
+                by = height - bh
+                pygame.draw.rect(surf, (25, 34, 60), (bx, by, 42, bh))
+                for wy in range(by + 8, height - 12, 12):
+                    for wx in range(bx + 6, bx + 34, 10):
+                        if (wx + wy + i) % 3 != 0:
+                            surf.fill((255, 218, 115) if (wx + i) % 5 == 0 else (80, 155, 225), (wx, wy, 4, 5))
+        elif theme == "vault":
+            w = 512
+            surf = pygame.Surface((w, height))
+            surf.fill((14, 19, 32))
+            for gx in range(0, w, 64):
+                pygame.draw.rect(surf, (22, 30, 48), (gx + 8, 24, 36, height - 36))
+                pygame.draw.rect(surf, (38, 52, 78), (gx + 8, 24, 36, height - 36), 1)
+                for ly in range(36, height - 28, 16):
+                    on = ((gx + ly) // 16) % 2 == 0
+                    surf.fill((0, 220, 248) if on else (35, 65, 90), (gx + 14, ly, 8, 3))
+                    surf.fill((255, 75, 95) if not on else (45, 75, 95), (gx + 28, ly, 6, 3))
+        else:
+            w = 504
+            surf = pygame.Surface((w, height))
+            surf.fill((17, 22, 35))
+            for gx in range(0, w, 72):
+                pygame.draw.rect(surf, (26, 33, 50), (gx, 0, 22, height))
+                pygame.draw.line(surf, (40, 50, 74), (gx + 21, 0), (gx + 21, height))
+                pygame.draw.rect(surf, (180, 228, 255), (gx + 28, 18, 22, 3))
+
+        self._bg_cache[theme] = surf
+        return surf
+
     def _build_shields(self):
-        """Build Police Riot Shield sprites (pristine, cracked, critical) facing right."""
         states = {}
         for state_name in ("ok", "cracked", "critical"):
             s = pygame.Surface((10, 22), pygame.SRCALPHA)
-            # Ballistic curved riot shield body
             pygame.draw.rect(s, (35, 68, 125), (1, 1, 7, 20), border_radius=2)
             pygame.draw.rect(s, (90, 175, 255), (2, 2, 5, 18), 1, border_radius=2)
-            # Armored polycarbonate visor window
             pygame.draw.rect(s, (185, 240, 255), (3, 4, 4, 5))
-            # White POLICE band across center
             pygame.draw.rect(s, (240, 246, 255), (2, 11, 5, 3))
             s.set_at((3, 12), (20, 40, 90))
             s.set_at((5, 12), (20, 40, 90))
@@ -262,24 +474,23 @@ class AssetBank:
             if state_name == "critical":
                 pygame.draw.line(s, (255, 120, 140), (6, 3), (2, 11))
                 pygame.draw.line(s, (255, 255, 255), (3, 9), (7, 16))
-            states[state_name] = add_pixel_outline(s)
+            r_spr = add_pixel_outline(s)
+            states[state_name] = r_spr
+            states[state_name + "_l"] = pygame.transform.flip(r_spr, True, False)
         return states
 
     def _build_guns(self):
-        """Build right-facing pixel gun sprites ready for 360/8-way rotation."""
         guns = {}
 
         def finish(surf):
             return add_pixel_outline(surf)
 
-        # Pistol
         s = pygame.Surface((11, 7), pygame.SRCALPHA)
         pygame.draw.rect(s, (165, 178, 198), (3, 1, 7, 3))
         pygame.draw.rect(s, (75, 85, 102), (3, 3, 2, 3))
         s.set_at((9, 1), (255, 230, 110))
         guns["pistol"] = finish(s)
 
-        # Carbine
         s = pygame.Surface((16, 8), pygame.SRCALPHA)
         pygame.draw.rect(s, (65, 78, 98), (1, 2, 11, 3))
         pygame.draw.rect(s, (150, 175, 205), (5, 1, 9, 2))
@@ -288,28 +499,24 @@ class AssetBank:
         pygame.draw.line(s, (200, 220, 240), (13, 2), (15, 2))
         guns["carbine"] = finish(s)
 
-        # Shotgun
         s = pygame.Surface((16, 8), pygame.SRCALPHA)
         pygame.draw.rect(s, (125, 78, 44), (1, 3, 5, 3))
         pygame.draw.rect(s, (155, 165, 180), (5, 2, 10, 2))
         pygame.draw.rect(s, (95, 105, 120), (6, 4, 6, 2))
         guns["shotgun"] = finish(s)
 
-        # Flamethrower
         s = pygame.Surface((17, 9), pygame.SRCALPHA)
-        pygame.draw.rect(s, (210, 68, 32), (1, 3, 6, 4))  # fuel canister
+        pygame.draw.rect(s, (210, 68, 32), (1, 3, 6, 4))
         pygame.draw.rect(s, (130, 140, 156), (6, 2, 8, 3))
-        pygame.draw.rect(s, (255, 165, 40), (14, 1, 2, 4))  # igniter nozzle
+        pygame.draw.rect(s, (255, 165, 40), (14, 1, 2, 4))
         guns["flamethrower"] = finish(s)
 
-        # RPG-7
         s = pygame.Surface((19, 9), pygame.SRCALPHA)
         pygame.draw.rect(s, (92, 112, 76), (0, 3, 14, 3))
-        pygame.draw.polygon(s, (220, 72, 48), [(13, 2), (18, 4), (13, 6)])  # warhead cone
+        pygame.draw.polygon(s, (220, 72, 48), [(13, 2), (18, 4), (13, 6)])
         pygame.draw.rect(s, (120, 82, 48), (5, 5, 2, 3))
         guns["rpg"] = finish(s)
 
-        # Hyper Railgun
         s = pygame.Surface((19, 8), pygame.SRCALPHA)
         pygame.draw.rect(s, (48, 62, 88), (1, 2, 16, 4))
         pygame.draw.line(s, (0, 255, 240), (4, 3), (17, 3))
@@ -317,14 +524,12 @@ class AssetBank:
             pygame.draw.line(s, (190, 250, 255), (cx, 1), (cx, 6))
         guns["railgun"] = finish(s)
 
-        # Tesla Arc Gun
         s = pygame.Surface((16, 9), pygame.SRCALPHA)
         pygame.draw.rect(s, (72, 58, 115), (2, 2, 10, 4))
         pygame.draw.circle(s, (185, 135, 255), (13, 4), 2)
         s.set_at((13, 4), (255, 255, 255))
         guns["tesla"] = finish(s)
 
-        # Vulcan Minigun
         s = pygame.Surface((18, 10), pygame.SRCALPHA)
         pygame.draw.rect(s, (78, 86, 102), (1, 2, 7, 6))
         for by in (2, 4, 6):
@@ -332,7 +537,6 @@ class AssetBank:
         pygame.draw.rect(s, (245, 195, 65), (12, 2, 2, 5))
         guns["minigun"] = finish(s)
 
-        # Plasma Thumper
         s = pygame.Surface((15, 9), pygame.SRCALPHA)
         pygame.draw.rect(s, (58, 85, 76), (2, 2, 8, 5))
         pygame.draw.rect(s, (80, 255, 150), (9, 2, 5, 4))
@@ -341,173 +545,232 @@ class AssetBank:
         return guns
 
     def get_agent_frames(self, team_color):
-        """Generate/cache animated pixel-art Contra x MI3 Spy Agent frames for a color."""
+        """Build rich, fluid, 100% opaque Agent animations pre-baked for Right, Left, and Hit-Flash!
+        Boot soles sit at the exact bottom pixel of the surface so characters stand flush on the ground!
+        """
         if team_color in self.agent_cache:
             return self.agent_cache[team_color]
 
-        dark_suit = (32, 38, 54)
-        mid_suit = (52, 62, 86)
-        skin = (238, 192, 154)
-        jetpack_col = (120, 132, 152)
+        dark_suit = (34, 42, 60)
+        mid_suit = (58, 70, 98)
+        boots = (22, 26, 38)
+        skin = (242, 196, 158)
+        jetpack_col = (132, 146, 168)
+        bright_band = (
+            min(255, team_color[0] + 45),
+            min(255, team_color[1] + 45),
+            min(255, team_color[2] + 45),
+        )
 
-        frames = {"idle": [], "run": [], "jump": [], "crawl": []}
+        raw = {"idle": [], "run": [], "jump_up": [], "jump_fall": [], "fly": [], "crawl": []}
 
-        # Standing / Running frames (14x22 base -> 16x24 outlined)
-        for step in range(4):
-            s = pygame.Surface((14, 22), pygame.SRCALPHA)
-            bob = 1 if step in (1, 3) else 0
-            # Jetpack on back
-            pygame.draw.rect(s, jetpack_col, (1, 7 + bob, 3, 7))
-            s.set_at((2, 14 + bob), (255, 140, 40))
-            # Head + Spy Visor + Contra Headband
-            pygame.draw.rect(s, skin, (4, 1 + bob, 6, 5))
-            pygame.draw.rect(s, team_color, (4, 1 + bob, 6, 2))  # headband
-            # Fluttering Contra headband tail
-            tail_y = 2 + bob + (1 if step % 2 else 0)
-            pygame.draw.line(s, team_color, (1, tail_y), (3, 1 + bob))
-            # Glowing MI3 spy goggles
-            pygame.draw.rect(s, (20, 26, 38), (6, 3 + bob, 4, 2))
-            s.set_at((8, 3 + bob), team_color)
-            s.set_at((9, 3 + bob), (235, 255, 255))
-            # Tactical vest torso
-            pygame.draw.rect(s, dark_suit, (4, 6 + bob, 6, 8))
-            pygame.draw.rect(s, mid_suit, (5, 7 + bob, 4, 5))
-            pygame.draw.line(s, team_color, (5, 9 + bob), (8, 9 + bob))
-            # Legs
-            if step == 0:
-                pygame.draw.rect(s, dark_suit, (4, 14, 2, 7))
-                pygame.draw.rect(s, dark_suit, (8, 14, 2, 7))
-            elif step == 1:
-                pygame.draw.rect(s, dark_suit, (3, 14, 3, 6))
-                pygame.draw.rect(s, dark_suit, (8, 14, 3, 7))
-            elif step == 2:
-                pygame.draw.rect(s, dark_suit, (5, 14, 2, 7))
-                pygame.draw.rect(s, dark_suit, (7, 14, 2, 7))
-            else:
-                pygame.draw.rect(s, dark_suit, (8, 14, 3, 6))
-                pygame.draw.rect(s, dark_suit, (3, 14, 3, 7))
-            outlined = add_pixel_outline(s)
-            frames["run"].append(outlined)
-            if step == 0:
-                frames["idle"].append(outlined)
+        def draw_upper_body(s, bob, lean_x, ribbon_wave, jet_glow=False):
+            # Jetpack on back (twin metallic cylinders)
+            jx = 2 + lean_x
+            pygame.draw.rect(s, jetpack_col, (jx, 6 + bob, 3, 7))
+            pygame.draw.line(s, (185, 200, 222), (jx + 1, 6 + bob), (jx + 1, 11 + bob))
+            nozzle_col = (255, 210, 75) if jet_glow else (225, 115, 35)
+            s.set_at((jx + 1, 13 + bob), nozzle_col)
+            if jet_glow:
+                s.set_at((jx, 14 + bob), (255, 145, 35))
+                s.set_at((jx + 2, 14 + bob), (255, 240, 150))
 
-        # Contra Somersault Jump frames (4 rotations of tucked ball)
-        ball = pygame.Surface((14, 14), pygame.SRCALPHA)
-        pygame.draw.circle(ball, dark_suit, (7, 7), 5)
-        pygame.draw.circle(ball, mid_suit, (7, 7), 3)
-        pygame.draw.line(ball, team_color, (3, 5), (11, 5), 2)
-        ball.set_at((9, 6), (240, 255, 255))
-        ball_out = add_pixel_outline(ball)
-        for rot in (0, -90, -180, -270):
-            frames["jump"].append(pygame.transform.rotate(ball_out, rot))
+            # Flowing Contra Headband Ribbon
+            hx = 5 + lean_x
+            hy = 1 + bob
+            pygame.draw.line(s, team_color, (hx - 3, hy + 1 + ribbon_wave), (hx, hy))
+            s.set_at((hx - 4, hy + 2 + ribbon_wave), bright_band)
 
-        # MI3 Prone Crawl frames (20x10 base -> 22x12 outlined, low profile fits 1-tile high vents!)
-        for cstep in range(2):
-            cs = pygame.Surface((20, 9), pygame.SRCALPHA)
-            # Jetpack flat on back
+            # Head & Glowing Tactical Spy Visor
+            pygame.draw.rect(s, skin, (hx, hy, 6, 5))
+            pygame.draw.rect(s, team_color, (hx, hy, 6, 2))
+            s.set_at((hx + 1, hy), bright_band)
+            pygame.draw.rect(s, (18, 24, 36), (hx + 2, hy + 2, 4, 2))
+            s.set_at((hx + 4, hy + 2), team_color)
+            s.set_at((hx + 5, hy + 2), (240, 255, 255))
+
+            # Armored Tactical Vest Torso
+            tx = 5 + lean_x
+            ty = 6 + bob
+            pygame.draw.rect(s, dark_suit, (tx, ty, 6, 8))
+            pygame.draw.rect(s, mid_suit, (tx + 1, ty + 1, 4, 5))
+            pygame.draw.line(s, team_color, (tx + 1, ty + 3), (tx + 4, ty + 3))
+            pygame.draw.line(s, (95, 110, 140), (tx, ty + 7), (tx + 5, ty + 7))  # utility belt
+
+        # 1. Idle Breathing (2 frames, 16x21 base -> boots flush on row 20!)
+        for f in range(2):
+            s = pygame.Surface((16, 21), pygame.SRCALPHA)
+            draw_upper_body(s, bob=f, lean_x=0, ribbon_wave=f)
+            # Planted tactical stance legs reaching row 20 (bottom pixel!)
+            pygame.draw.rect(s, dark_suit, (5, 14, 2, 5))
+            pygame.draw.rect(s, boots, (5, 19, 3, 2))
+            pygame.draw.rect(s, dark_suit, (9, 14, 2, 5))
+            pygame.draw.rect(s, boots, (9, 19, 3, 2))
+            raw["idle"].append(add_pixel_outline(s))
+
+        # 2. Fluid 6-Frame Contra Run Cycle (boots reach row 20 on planted foot!)
+        strides = [
+            ((3, 14, 3, 5, 2, 19), (10, 14, 3, 4, 11, 18), 0, 0),
+            ((4, 14, 3, 6, 4, 19), (9, 14, 3, 5, 10, 18), 1, 1),
+            ((6, 14, 3, 6, 6, 19), (7, 14, 2, 5, 7, 18), 0, 1),
+            ((10, 14, 3, 5, 11, 18), (3, 14, 3, 5, 2, 19), 0, 0),
+            ((9, 14, 3, 5, 10, 18), (4, 14, 3, 6, 4, 19), 1, -1),
+            ((7, 14, 2, 5, 7, 18), (6, 14, 3, 6, 6, 19), 0, 0),
+        ]
+        for leg_a, leg_b, bob, rib in strides:
+            s = pygame.Surface((16, 21), pygame.SRCALPHA)
+            draw_upper_body(s, bob=bob, lean_x=1, ribbon_wave=rib)
+            pygame.draw.rect(s, dark_suit, leg_a[:4])
+            pygame.draw.rect(s, boots, (leg_a[4], leg_a[5], 3, 2))
+            pygame.draw.rect(s, mid_suit, leg_b[:4])
+            pygame.draw.rect(s, boots, (leg_b[4], leg_b[5], 3, 2))
+            raw["run"].append(add_pixel_outline(s))
+
+        # 3. Athletic Full-Body Airborne Jump (Rising & Falling — NEVER shrinks or disappears!)
+        s_up = pygame.Surface((16, 21), pygame.SRCALPHA)
+        draw_upper_body(s_up, bob=0, lean_x=1, ribbon_wave=1)
+        pygame.draw.rect(s_up, dark_suit, (5, 14, 3, 5))
+        pygame.draw.rect(s_up, boots, (4, 18, 3, 2))
+        pygame.draw.rect(s_up, mid_suit, (9, 13, 3, 4))  # front knee tucked up!
+        pygame.draw.rect(s_up, boots, (10, 16, 3, 2))
+        raw["jump_up"].append(add_pixel_outline(s_up))
+
+        s_fall = pygame.Surface((16, 21), pygame.SRCALPHA)
+        draw_upper_body(s_fall, bob=0, lean_x=0, ribbon_wave=-1)
+        pygame.draw.rect(s_fall, dark_suit, (4, 14, 3, 5))
+        pygame.draw.rect(s_fall, boots, (3, 19, 3, 2))
+        pygame.draw.rect(s_fall, mid_suit, (9, 14, 3, 4))
+        pygame.draw.rect(s_fall, boots, (10, 18, 3, 2))
+        raw["jump_fall"].append(add_pixel_outline(s_fall))
+
+        # 4. Dedicated Full-Body Jetpack Flight Pose (2 animated thruster frames — 100% solid & heroic!)
+        for jf in range(2):
+            sf = pygame.Surface((16, 21), pygame.SRCALPHA)
+            draw_upper_body(sf, bob=0, lean_x=1, ribbon_wave=jf, jet_glow=True)
+            pygame.draw.rect(sf, dark_suit, (4, 14, 3, 4))
+            pygame.draw.rect(sf, boots, (3, 17 + jf, 3, 2))
+            pygame.draw.rect(sf, mid_suit, (8, 14, 3, 5))
+            pygame.draw.rect(sf, boots, (8, 18, 3, 2))
+            raw["fly"].append(add_pixel_outline(sf))
+
+        # 5. Smooth 4-Frame Military Elbow-Crawl (20x10 base -> flush on row 9!)
+        for cstep in range(4):
+            cs = pygame.Surface((20, 10), pygame.SRCALPHA)
+            off = cstep % 2
             pygame.draw.rect(cs, jetpack_col, (6, 1, 6, 2))
-            # Legs stretched back
-            leg_off = 1 if cstep == 1 else 0
-            pygame.draw.rect(cs, dark_suit, (1 + leg_off, 4, 7, 3))
-            # Tactical torso horizontal
-            pygame.draw.rect(cs, dark_suit, (7, 3, 7, 5))
-            pygame.draw.line(cs, team_color, (8, 5), (12, 5))
-            # Head low forward with spy visor
+            pygame.draw.rect(cs, dark_suit, (2 + off, 5, 6, 4))
+            pygame.draw.rect(cs, boots, (0 + off, 7, 3, 3))
+            pygame.draw.rect(cs, dark_suit, (7, 4, 7, 6))
+            pygame.draw.line(cs, team_color, (8, 6), (13, 6))
             pygame.draw.rect(cs, skin, (14, 2, 5, 5))
             pygame.draw.rect(cs, team_color, (13, 2, 6, 2))
             cs.set_at((17, 4), team_color)
             cs.set_at((18, 4), (240, 255, 255))
-            frames["crawl"].append(add_pixel_outline(cs))
+            raw["crawl"].append(add_pixel_outline(cs))
 
-        self.agent_cache[team_color] = frames
-        return frames
+        # Pre-cache Right, Left, and Hit-Flash variants so draw() NEVER allocates or mutates surfaces!
+        pack = {"r": raw, "l": {}, "flash_r": {}, "flash_l": {}}
+        for state_key, flist in raw.items():
+            pack["l"][state_key] = [pygame.transform.flip(sp, True, False) for sp in flist]
+            pack["flash_r"][state_key] = [white_flash_copy(sp) for sp in flist]
+            pack["flash_l"][state_key] = [white_flash_copy(sp) for sp in pack["l"][state_key]]
+
+        self.agent_cache[team_color] = pack
+        return pack
 
     def _build_enemies(self):
-        """Build sprites for Guards, Shield Enforcers, Snipers, Drones, Turrets, RPG Heavies, and Bosses."""
         enemies = {}
 
         def make_humanoid(vest_col, visor_col, helmet_col):
-            frames = []
-            for step in range(2):
-                s = pygame.Surface((14, 22), pygame.SRCALPHA)
-                pygame.draw.rect(s, helmet_col, (4, 1, 6, 5))
-                pygame.draw.rect(s, visor_col, (7, 3, 3, 2))
-                pygame.draw.rect(s, vest_col, (4, 6, 6, 8))
-                off = 1 if step == 1 else 0
-                pygame.draw.rect(s, (30, 34, 44), (4 - off, 14, 2, 7))
-                pygame.draw.rect(s, (30, 34, 44), (8 + off, 14, 2, 7))
-                frames.append(add_pixel_outline(s))
-            return frames
+            frames_r = []
+            for step in range(4):
+                s = pygame.Surface((14, 21), pygame.SRCALPHA)
+                bob = 1 if step in (1, 3) else 0
+                pygame.draw.rect(s, helmet_col, (4, 1 + bob, 6, 5))
+                pygame.draw.rect(s, visor_col, (7, 3 + bob, 3, 2))
+                pygame.draw.rect(s, vest_col, (4, 6 + bob, 6, 8))
+                off = (-1, 0, 1, 0)[step]
+                pygame.draw.rect(s, (30, 34, 44), (4 + off, 14, 2, 7))
+                pygame.draw.rect(s, (30, 34, 44), (8 - off, 14, 2, 7))
+                frames_r.append(add_pixel_outline(s))
+            frames_l = [pygame.transform.flip(f, True, False) for f in frames_r]
+            return {
+                "r": frames_r,
+                "l": frames_l,
+                "flash_r": [white_flash_copy(f) for f in frames_r],
+                "flash_l": [white_flash_copy(f) for f in frames_l],
+            }
 
-        enemies["guard"] = make_humanoid((75, 42, 52), (255, 70, 80), (48, 52, 64))
-        enemies["shield_guard"] = make_humanoid((42, 65, 110), (110, 210, 255), (32, 46, 82))
-        enemies["sniper"] = make_humanoid((45, 72, 58), (120, 255, 95), (34, 48, 40))
-        enemies["rpg_heavy"] = make_humanoid((125, 68, 35), (255, 185, 50), (78, 48, 30))
+        enemies["guard"] = make_humanoid((85, 44, 56), (255, 75, 85), (52, 56, 70))
+        enemies["shield_guard"] = make_humanoid((44, 68, 118), (110, 215, 255), (34, 48, 86))
+        enemies["sniper"] = make_humanoid((46, 82, 62), (130, 255, 95), (34, 52, 42))
+        enemies["rpg_heavy"] = make_humanoid((135, 72, 36), (255, 190, 50), (82, 50, 32))
 
-        # Flying Hover Drone
-        drone_frames = []
+        drone_r = []
         for f in range(2):
-            ds = pygame.Surface((16, 12), pygame.SRCALPHA)
-            pygame.draw.ellipse(ds, (72, 84, 108), (2, 3, 12, 7))
+            ds = pygame.Surface((16, 11), pygame.SRCALPHA)
+            pygame.draw.ellipse(ds, (76, 88, 114), (2, 3, 12, 7))
             pygame.draw.circle(ds, (255, 58, 76), (8, 6), 2)
-            ds.set_at((8, 6), (255, 230, 230))
             wing_x = 1 if f == 0 else 2
             pygame.draw.line(ds, (0, 225, 255), (wing_x, 2), (5, 2))
             pygame.draw.line(ds, (0, 225, 255), (10, 2), (15 - wing_x, 2))
-            drone_frames.append(add_pixel_outline(ds))
-        enemies["drone"] = drone_frames
+            drone_r.append(add_pixel_outline(ds))
+        enemies["drone"] = {
+            "r": drone_r,
+            "l": drone_r,
+            "flash_r": [white_flash_copy(f) for f in drone_r],
+            "flash_l": [white_flash_copy(f) for f in drone_r],
+        }
 
-        # Ceiling / Wall Auto-Turret
-        ts = pygame.Surface((16, 14), pygame.SRCALPHA)
+        ts = pygame.Surface((16, 13), pygame.SRCALPHA)
         pygame.draw.rect(ts, (82, 92, 114), (3, 0, 10, 5))
         pygame.draw.circle(ts, (52, 60, 78), (8, 7), 5)
         pygame.draw.circle(ts, (255, 65, 80), (8, 7), 2)
-        enemies["turret"] = [add_pixel_outline(ts)]
+        t_out = [add_pixel_outline(ts)]
+        enemies["turret"] = {"r": t_out, "l": t_out, "flash_r": [white_flash_copy(t_out[0])], "flash_l": [white_flash_copy(t_out[0])]}
 
-        # Boss Armored Mech Core
-        boss_frames = []
+        boss_r = []
         for f in range(2):
-            bs = pygame.Surface((34, 38), pygame.SRCALPHA)
-            pygame.draw.rect(bs, (64, 74, 98), (4, 4, 26, 24), border_radius=4)
-            pygame.draw.rect(bs, (110, 126, 158), (7, 7, 20, 16), 2, border_radius=3)
+            bs = pygame.Surface((34, 36), pygame.SRCALPHA)
+            pygame.draw.rect(bs, (64, 74, 98), (4, 3, 26, 24), border_radius=4)
+            pygame.draw.rect(bs, (110, 126, 158), (7, 6, 20, 16), 2, border_radius=3)
             core_col = (255, 65, 88) if f == 0 else (255, 165, 55)
-            pygame.draw.circle(bs, core_col, (17, 15), 5)
-            pygame.draw.circle(bs, (255, 245, 230), (17, 15), 2)
-            # Mech legs / thrusters
-            pygame.draw.rect(bs, (45, 52, 70), (6, 28, 7, 9))
-            pygame.draw.rect(bs, (45, 52, 70), (21, 28, 7, 9))
-            pygame.draw.rect(bs, (185, 55, 65), (1, 11, 4, 10))
-            pygame.draw.rect(bs, (185, 55, 65), (29, 11, 4, 10))
-            boss_frames.append(add_pixel_outline(bs))
-        enemies["boss"] = boss_frames
+            pygame.draw.circle(bs, core_col, (17, 14), 5)
+            pygame.draw.circle(bs, (255, 245, 230), (17, 14), 2)
+            pygame.draw.rect(bs, (45, 52, 70), (6, 27, 7, 9))
+            pygame.draw.rect(bs, (45, 52, 70), (21, 27, 7, 9))
+            pygame.draw.rect(bs, (185, 55, 65), (1, 10, 4, 10))
+            pygame.draw.rect(bs, (185, 55, 65), (29, 10, 4, 10))
+            boss_r.append(add_pixel_outline(bs))
+        boss_l = [pygame.transform.flip(f, True, False) for f in boss_r]
+        enemies["boss"] = {
+            "r": boss_r,
+            "l": boss_l,
+            "flash_r": [white_flash_copy(f) for f in boss_r],
+            "flash_l": [white_flash_copy(f) for f in boss_l],
+        }
 
         return enemies
 
     def _build_pickups(self):
-        """Build glowing Contra capsules, weapon crates, medkits, shield kits, fuel pods, and keycards."""
         p = {}
-
-        # Medkit (restores Minecraft hearts)
         s = pygame.Surface((12, 11), pygame.SRCALPHA)
         pygame.draw.rect(s, (238, 244, 252), (1, 2, 10, 8), border_radius=2)
         pygame.draw.rect(s, (235, 42, 64), (5, 3, 2, 6))
         pygame.draw.rect(s, (235, 42, 64), (3, 5, 6, 2))
         p["medkit"] = add_pixel_outline(s)
 
-        # Shield Repair Kit
         s = pygame.Surface((12, 12), pygame.SRCALPHA)
         pygame.draw.polygon(s, (65, 175, 255), [(6, 1), (11, 3), (10, 8), (6, 11), (2, 8), (1, 3)])
         pygame.draw.polygon(s, (215, 245, 255), [(6, 3), (9, 4), (8, 7), (6, 9), (4, 7), (3, 4)], 1)
         p["shield_kit"] = add_pixel_outline(s)
 
-        # Jetpack Fuel Canister
         s = pygame.Surface((10, 13), pygame.SRCALPHA)
         pygame.draw.rect(s, (255, 142, 32), (1, 3, 8, 9), border_radius=2)
         pygame.draw.rect(s, (255, 230, 95), (3, 5, 4, 4))
         pygame.draw.rect(s, (150, 160, 175), (3, 1, 4, 2))
         p["fuel"] = add_pixel_outline(s)
 
-        # Contra Winged Power Capsule
         s = pygame.Surface((16, 11), pygame.SRCALPHA)
         pygame.draw.ellipse(s, (220, 52, 68), (2, 2, 12, 7))
         pygame.draw.ellipse(s, (255, 215, 75), (5, 3, 6, 5))
@@ -515,19 +778,19 @@ class AssetBank:
         pygame.draw.line(s, (240, 248, 255), (13, 3), (15, 3))
         p["power"] = add_pixel_outline(s)
 
-        # Weapon Crate
-        s = pygame.Surface((15, 11), pygame.SRCALPHA)
-        pygame.draw.rect(s, (58, 74, 98), (1, 1, 13, 9), border_radius=2)
-        pygame.draw.rect(s, (0, 228, 255), (2, 4, 11, 3))
-        p["weapon"] = add_pixel_outline(s)
+        if "chest" in self.cc0:
+            p["weapon"] = add_pixel_outline(self.cc0["chest"])
+        else:
+            s = pygame.Surface((15, 11), pygame.SRCALPHA)
+            pygame.draw.rect(s, (58, 74, 98), (1, 1, 13, 9), border_radius=2)
+            pygame.draw.rect(s, (0, 228, 255), (2, 4, 11, 3))
+            p["weapon"] = add_pixel_outline(s)
 
-        # IMF Security Keycard
         s = pygame.Surface((12, 9), pygame.SRCALPHA)
         pygame.draw.rect(s, (255, 208, 56), (1, 1, 10, 7), border_radius=1)
         pygame.draw.rect(s, (30, 36, 52), (2, 3, 8, 2))
         p["keycard"] = add_pixel_outline(s)
 
-        # Explosive Red Barrel
         s = pygame.Surface((13, 16), pygame.SRCALPHA)
         pygame.draw.rect(s, (210, 44, 52), (1, 1, 11, 14), border_radius=2)
         pygame.draw.line(s, (255, 195, 65), (1, 5), (11, 5))
