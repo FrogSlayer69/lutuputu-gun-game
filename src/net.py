@@ -596,6 +596,8 @@ class RoomNetworkManager:
                     "sh": int(ag.shield_up),
                     "sd": round(ag.shield_durability, 1),
                     "jp": int(ag.jetpack_active),
+                    "gr": int(ag.on_ground),
+                    "ri": int(ag.run_intent),
                     "w": ag.current_weapon,
                     "cm": round(ag.camo_timer, 1),
                     "kl": ag.kills,
@@ -636,6 +638,8 @@ class RoomNetworkManager:
                     ag.shield_up = bool(st["sh"])
                     ag.shield_durability = float(st["sd"])
                     ag.jetpack_active = bool(st["jp"])
+                    ag.on_ground = bool(st.get("gr", abs(ag.vy) < 25.0))
+                    ag.run_intent = bool(st.get("ri", abs(ag.vx) > 8.0))
                     ag.current_weapon = st["w"]
                     ag.power_timers["stealth_camo"] = float(st.get("cm", 0.0))
                     ag.kills = max(ag.kills, int(st.get("kl", ag.kills)))

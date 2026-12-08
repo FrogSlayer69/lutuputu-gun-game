@@ -319,6 +319,7 @@ class CombatWorld:
         self.next_enemy_id = 1
 
         self.cam_x = 0.0
+        self.cam_look_x = 0.0
         self.cam_y = 0.0
         self.room_wipe_timer = 0.0
         self.room_wipe_label = ""
@@ -378,8 +379,9 @@ class CombatWorld:
 
     def snap_camera_to(self, agent):
         room = self.rooms[agent.room_id]
-        self.cam_x = max(0.0, min(max(0.0, room.pixel_w - INTERNAL_W), agent.cx - INTERNAL_W * 0.5))
-        self.cam_y = max(0.0, min(max(0.0, room.pixel_h - INTERNAL_H), agent.cy - INTERNAL_H * 0.5))
+        self.cam_look_x = 0.0
+        self.cam_x = float(max(0.0, min(max(0.0, room.pixel_w - INTERNAL_W), math.floor(agent.cx) - INTERNAL_W // 2)))
+        self.cam_y = float(max(0.0, min(max(0.0, room.pixel_h - INTERNAL_H), math.floor(agent.cy - INTERNAL_H * 0.5))))
 
     def add_killfeed(self, msg):
         self.killfeed.append([msg, 4.2])
@@ -834,8 +836,10 @@ class CombatWorld:
                     ag.invuln_timer = max(0.0, ag.invuln_timer - dt)
                 if ag.door_grace > 0:
                     ag.door_grace = max(0.0, ag.door_grace - dt)
-                if abs(ag.vx) > 8.0:
-                    ag.anim_timer += dt * 1.4
+                if ag.run_intent and ag.on_ground and abs(ag.vx) > 8.0:
+                    ag.anim_timer += dt * 1.4 * (abs(ag.vx) / 132.0)
+                elif not ag.run_intent:
+                    ag.anim_timer = 0.0
                 if ag.jetpack_active:
                     ag.jetpack_visual_hold = 0.18
                     if la and ag.room_id == la.room_id:
@@ -964,12 +968,20 @@ class CombatWorld:
 
         if la:
             cur_room = self.rooms[la.room_id]
-            look_x = math.cos(la.aim_angle) * 20.0
-            look_y = math.sin(la.aim_angle) * 12.0
-            target_cx = max(0.0, min(max(0.0, cur_room.pixel_w - INTERNAL_W), la.cx + look_x - INTERNAL_W * 0.5))
-            target_cy = max(0.0, min(max(0.0, cur_room.pixel_h - INTERNAL_H), la.cy + look_y - INTERNAL_H * 0.5))
-            self.cam_x += (target_cx - self.cam_x) * min(1.0, 10.0 * dt)
-            self.cam_y += (target_cy - self.cam_y) * min(1.0, 10.0 * dt)
+            max_cam_x = max(0.0, cur_room.pixel_w - INTERNAL_W)
+            max_cam_y = max(0.0, cur_room.pixel_h - INTERNAL_H)
+            # Gentle look-ahead toward the aim direction, heavily smoothed so a cursor moving
+            # around the avatar never makes the whole screen (and the avatar) wobble.
+            look_target = math.cos(la.aim_angle) * 14.0
+            self.cam_look_x += (look_target - self.cam_look_x) * min(1.0, 3.0 * dt)
+            # Horizontal camera is locked to whole pixels relative to the avatar: while running or
+            # standing the avatar keeps a perfectly steady spot on screen (no 1px shimmer).
+            self.cam_x = float(max(0.0, min(max_cam_x, math.floor(la.cx) - INTERNAL_W // 2 + int(round(self.cam_look_x)))))
+            # Vertical camera uses a dead-zone so tiny hops / landing settles do not move the screen.
+            target_cy = max(0.0, min(max_cam_y, la.cy - INTERNAL_H * 0.5))
+            dy = target_cy - self.cam_y
+            beyond = dy - max(-9.0, min(9.0, dy))
+            self.cam_y = float(max(0.0, min(max_cam_y, self.cam_y + beyond * min(1.0, 9.0 * dt))))
             self.vfx.update(dt, solid_check=cur_room.is_solid_px)
 
             if self.mode == "singleplayer" and not la.alive and la.lives <= 0:

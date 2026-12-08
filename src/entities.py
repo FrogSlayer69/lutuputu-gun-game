@@ -232,6 +232,7 @@ class Agent:
         self.drop_thru_timer = 0.0
         self.door_grace = 0.0
         self.anim_timer = 0.0
+        self.run_intent = False
         self.idle_timer = 0.0
         self.gun_kick = 0.0
 
@@ -672,12 +673,19 @@ class Agent:
             self.activate_power(world)
 
         move_dir = (1 if inp.get("right") else 0) - (1 if inp.get("left") else 0)
+        self.run_intent = move_dir != 0
         if move_dir != 0 and not inp.get("mouse_aim_active"):
             self.facing = move_dir
 
         if inp.get("mouse_aim_active"):
             self.aim_angle = inp["aim_angle"]
-            self.facing = 1 if math.cos(self.aim_angle) >= 0 else -1
+            # Hysteresis: the sprite only flips when the cursor is clearly on the other side,
+            # so a cursor hovering over the avatar can no longer make it flicker left/right.
+            aim_cos = math.cos(self.aim_angle)
+            if aim_cos > 0.22:
+                self.facing = 1
+            elif aim_cos < -0.22:
+                self.facing = -1
         else:
             ay = (-1 if inp.get("up") else 0) + (1 if inp.get("down") else 0)
             ax = move_dir if (move_dir != 0 or ay == 0) else 0
@@ -705,6 +713,8 @@ class Agent:
             world.dash_damage_check(self)
         else:
             accel = 980.0 if self.on_ground else 680.0
+            if move_dir == 0 and self.on_ground:
+                accel = 3200.0  # stop almost instantly when you let go, so no sliding-run
             target_vx = move_dir * max_spd
             if self.vx < target_vx:
                 self.vx = min(target_vx, self.vx + accel * dt)
@@ -777,8 +787,12 @@ class Agent:
         if inp.get("shoot"):
             self.fire_weapon(world, aim_override=inp.get("bot_fire_angle"))
 
-        if abs(self.vx) > 8.0:
-            self.anim_timer += dt * (1.45 if not self.crawling else 0.95)
+        if self.run_intent and self.on_ground and abs(self.vx) > 8.0:
+            # Stride speed follows real ground speed; nothing animates while standing still.
+            self.anim_timer += dt * (abs(self.vx) / 132.0) * (1.45 if not self.crawling else 0.95)
+        elif not self.run_intent or not self.on_ground:
+            if not self.crawling:
+                self.anim_timer = 0.0
 
     def _do_jump(self, world, is_double):
         self.vy = -222.0 if not is_double else -208.0
@@ -827,6 +841,26 @@ class Agent:
                     self.on_ground = True
                     break
 
+        # Ground probe: a body resting on the floor sits less than a pixel above it after each
+        # gravity tick, so the integer hitbox misses the tile for several frames and the avatar
+        # used to flip idle -> falling -> idle (visible shaking). Look 1px below and stay grounded.
+        if not self.on_ground and 0.0 <= self.vy < 60.0:
+            probe = self.rect.move(0, 1)
+            feet = self.y + self.h
+            for tile_rect in room.get_solid_rects_near(probe):
+                if probe.colliderect(tile_rect) and tile_rect.top >= feet - 1.5:
+                    self.y = float(tile_rect.top - self.h)
+                    self.vy = 0.0
+                    self.on_ground = True
+                    break
+            if not self.on_ground and self.drop_thru_timer <= 0:
+                for ow_rect in room.get_oneway_rects_near(probe):
+                    if probe.colliderect(ow_rect) and feet <= ow_rect.top + 1.5 and ow_rect.top >= feet - 1.5:
+                        self.y = float(ow_rect.top - self.h)
+                        self.vy = 0.0
+                        self.on_ground = True
+                        break
+
         if room.touches_hazard(self.rect):
             self.take_damage(2, self.cx, world, ignore_shield=True)
             if self.alive:
@@ -855,16 +889,18 @@ class Agent:
                 spr = bank["jump_up"][0]
             else:
                 spr = bank["jump_fall"][0]
-        elif abs(self.vx) > 8.0:
+        elif self.run_intent and abs(self.vx) > 8.0:
             idx = int(self.anim_timer * 11) % len(bank["run"])
             spr = bank["run"][idx]
         else:
             idx = int(self.idle_timer * 2.4) % len(bank["idle"])
             spr = bank["idle"][idx]
 
-        # Exact flush ground alignment: bottom boot pixel sits directly on `self.y + self.h`!
-        draw_x = int(round(self.cx - cam_x - spr.get_width() * 0.5))
-        draw_y = int(round(self.y + self.h - cam_y - spr.get_height() + 1))
+        # Exact flush ground alignment: bottom boot pixel sits directly on `self.y + self.h`.
+        # floor() (not round()) keeps the sprite locked to the same pixel grid as the camera,
+        # which removes the 1px left/right/up/down shimmer while moving or standing.
+        draw_x = int(math.floor(self.cx - cam_x - spr.get_width() * 0.5))
+        draw_y = int(math.floor(self.y + self.h - cam_y - spr.get_height() + 1))
 
         # Only dim remote opponents when THEY use Optical Camo; local player stays 100% solid & clear!
         if not is_local and self.camo_timer > 0:
@@ -885,8 +921,8 @@ class Agent:
         wid = "pistol" if self.shield_up else self.current_weapon
         gun_rot = assets.get_rotated_gun(wid, self.aim_angle, self.facing)
         reach = 4.5 - self.gun_kick
-        gx = int(round(self.cx - cam_x + math.cos(self.aim_angle) * reach - gun_rot.get_width() * 0.5))
-        gy = int(round((self.y + 5 if self.crawling else self.cy) - cam_y + math.sin(self.aim_angle) * (reach * 0.7) - gun_rot.get_height() * 0.5))
+        gx = int(math.floor(self.cx - cam_x + math.cos(self.aim_angle) * reach - gun_rot.get_width() * 0.5 + 0.5))
+        gy = int(math.floor((self.y + 5 if self.crawling else self.cy) - cam_y + math.sin(self.aim_angle) * (reach * 0.7) - gun_rot.get_height() * 0.5 + 0.5))
         if not is_local and self.camo_timer > 0:
             g_cloak = gun_rot.copy()
             g_cloak.set_alpha(45)
