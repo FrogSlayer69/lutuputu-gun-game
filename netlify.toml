@@ -1,0 +1,22 @@
+"$schema" = "https://open-api.netlify.com/netlify.schema.json"
+
+[build]
+  publish = "build/web"
+  command = "pip install pygame-ce pygbag && python -m pygbag --build --width 960 --height 540 --ume_block 0 --template custom.tmpl --title \"Lutuputu Gun Game\" main.py"
+  environment = { PYTHON_VERSION = "3.12" }
+
+[[headers]]
+  for = "/*.apk"
+  [headers.values]
+    Cache-Control = "public, max-age=60, must-revalidate"
+    Content-Type = "application/octet-stream"
+
+[[headers]]
+  for = "/*.tar.gz"
+  [headers.values]
+    Cache-Control = "public, max-age=60, must-revalidate"
+
+[[headers]]
+  for = "/*.wasm"
+  [headers.values]
+    Content-Type = "application/wasm"

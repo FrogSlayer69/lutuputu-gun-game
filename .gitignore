@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.py[cod]
+build/
+.netlify/
+*.log
+data/settings.json
