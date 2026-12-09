@@ -6,6 +6,7 @@ import { DurableObject } from "cloudflare:workers";
 //  - everything else  -> static game files (env.ASSETS if bound, otherwise the
 //    GitHub Pages build, cached at Cloudflare's edge).
 const ORIGIN = "https://frogslayer69.github.io/lutuputu-gun-game";
+const BUILD = "f2b1d78"; // bump to bypass the edge cache after a new GitHub Pages build
 
 export class GameRoom extends DurableObject {
   constructor(ctx, env) {
@@ -209,11 +210,11 @@ async function serveGame(request, env) {
     return new Response("Method not allowed", { status: 405 });
   }
   const path = url.pathname === "/" ? "/index.html" : url.pathname;
-  const upstream = await fetch(ORIGIN + path, {
-    cf: { cacheEverything: true, cacheTtl: 600 }
+  const upstream = await fetch(ORIGIN + path + "?v=" + BUILD, {
+    cf: { cacheEverything: true, cacheTtl: 60 }
   });
   const headers = new Headers(upstream.headers);
-  headers.set("Cache-Control", "public, max-age=300");
+  headers.set("Cache-Control", "public, max-age=60");
   headers.set("Access-Control-Allow-Origin", "*");
   headers.delete("Set-Cookie");
   return new Response(upstream.body, { status: upstream.status, headers: headers });
