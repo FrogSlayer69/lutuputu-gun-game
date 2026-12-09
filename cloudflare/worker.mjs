@@ -10,7 +10,7 @@ import { DurableObject } from "cloudflare:workers";
  *   Map Voting, late/reconnected match catch-up, and synchronized post-match return to Room Lobby.
  */
 const ORIGIN = "https://frogslayer69.github.io/lutuputu-gun-game";
-const BUILD = "095e5e7";
+const BUILD = "bac7efb";
 
 const MAX_SLOTS = 4;
 const NCHAR = 8;
