@@ -1434,7 +1434,7 @@ class CombatWorld:
 
         # Mini Militia Ranked Scoreboard Strip (Multiplayer) or Hostiles Counter (Singleplayer)
         if self.mode == "multiplayer":
-            sy = 41
+            sy = 61
             if self.ping_display > 0:
                 pcol = PALETTE["ui_green"] if self.ping_display < 80 else PALETTE["ui_gold"]
                 self.assets.draw_text(surf, f"{self.fps_display}FPS | PING {self.ping_display}ms", INTERNAL_W - 6, sy, pcol, size="sm", right=True)
@@ -1447,15 +1447,16 @@ class CombatWorld:
                 sy += 11
         else:
             rem_enemies = sum(1 for e in self.enemies if e.alive)
-            self.assets.draw_text(surf, f"HOSTILES: {rem_enemies} | {self.fps_display}FPS", INTERNAL_W - 6, 41, PALETTE["ui_gold"], size="sm", right=True)
+            self.assets.draw_text(surf, f"HOSTILES: {rem_enemies} | {self.fps_display}FPS", INTERNAL_W - 6, 61, PALETTE["ui_gold"], size="sm", right=True)
 
         ky = INTERNAL_H - 38
         for msg, _ in reversed(self.killfeed):
             self.assets.draw_text(surf, msg, INTERNAL_W - 6, ky, PALETTE["ui_gold"], size="sm", right=True)
             ky -= 11
 
-        if not la.alive and la.lives > 0:
+        if not la.alive and (self.unlimited_lives or la.lives > 0):
             pygame.draw.rect(surf, (12, 14, 24), (INTERNAL_W // 2 - 88, INTERNAL_H // 2 - 18, 176, 34), border_radius=4)
             pygame.draw.rect(surf, PALETTE["ui_red"], (INTERNAL_W // 2 - 88, INTERNAL_H // 2 - 18, 176, 34), 1, border_radius=4)
             self.assets.draw_text(surf, f"RESPAWNING IN {max(0.1, la.respawn_timer):.1f}s", INTERNAL_W // 2, INTERNAL_H // 2 - 4, PALETTE["ui_red"], size="md", center=True)
-            self.assets.draw_text(surf, f"{la.lives} LIVES REMAINING", INTERNAL_W // 2, INTERNAL_H // 2 + 10, PALETTE["white"], size="sm", center=True)
+            rem_lbl = "UNLIMITED LIVES" if self.unlimited_lives else f"{la.lives} LIVES REMAINING"
+            self.assets.draw_text(surf, rem_lbl, INTERNAL_W // 2, INTERNAL_H // 2 + 10, PALETTE["white"], size="sm", center=True)
