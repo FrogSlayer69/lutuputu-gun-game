@@ -1,4 +1,4 @@
-"""Core configuration, weapon & power specs, and persistent settings."""
+"""Core configuration, 8 distinct playable characters, game modes, weapon & power specs, and persistent settings."""
 import json
 import os
 import sys
@@ -6,7 +6,8 @@ import pygame
 
 GAME_TITLE = "LUTUPUTU GUN GAME"
 GAME_SUBTITLE = "CONTRA x MISSION IMPOSSIBLE III x MINI MILITIA"
-VERSION = "1.0.0"
+CREDITS_TEXT = "Developed by Omio Kun & Shahriar Khadem"
+VERSION = "3.0.0"
 
 INTERNAL_W = 480
 INTERNAL_H = 270
@@ -45,12 +46,45 @@ PALETTE = {
     "fuel": (255, 152, 36),
 }
 
-PLAYER_COLORS = [
-    ("AGENT CYAN", (0, 215, 255)),
-    ("VIPER RED", (255, 68, 85)),
-    ("COBRA LIME", (80, 245, 120)),
-    ("PHANTOM GOLD", (255, 205, 55)),
+# 8 Distinct Playable Characters (Unique Headgear/Visor/Armor Silhouette + Color so players NEVER match!)
+PLAYER_CHARACTERS = [
+    {"id": 0, "name": "ETHAN", "role": "CYBER SPY", "color": (0, 218, 255), "style": "spy"},
+    {"id": 1, "name": "VIPER", "role": "RED COMMANDO", "color": (255, 68, 85), "style": "commando"},
+    {"id": 2, "name": "COBRA", "role": "JUNGLE RANGER", "color": (80, 245, 120), "style": "ranger"},
+    {"id": 3, "name": "PHANTOM", "role": "GOLD SPEC-OPS", "color": (255, 205, 55), "style": "phantom"},
+    {"id": 4, "name": "NOVA", "role": "NEON VALKYRIE", "color": (235, 95, 255), "style": "valkyrie"},
+    {"id": 5, "name": "TITAN", "role": "ARCTIC BREACH", "color": (140, 210, 255), "style": "titan"},
+    {"id": 6, "name": "BLAZE", "role": "SOLAR PYRO", "color": (255, 138, 42), "style": "pyro"},
+    {"id": 7, "name": "SHADOW", "role": "MINT SHINOBI", "color": (72, 255, 198), "style": "ninja"},
 ]
+
+PLAYER_COLORS = [(f"{c['name']} {c['role'].split()[0]}", c["color"]) for c in PLAYER_CHARACTERS]
+
+# Host-Customizable Multiplayer Game Modes, Timers, & Lives
+MP_GAME_MODES = [
+    {"id": "dm", "name": "DEATHMATCH", "desc": "Mini Militia FFA: Lives + Combat Points!"},
+    {"id": "brawl", "name": "TIMED BRAWL", "desc": "Unlimited Lives! Highest Score Before Time Ends!"},
+    {"id": "sniper", "name": "SNIPER & RAIL", "desc": "Hyper Railgun + Tesla Arc + Jetpack Dogfights!"},
+    {"id": "heavy", "name": "HEAVY CHAOS", "desc": "RPG-7 + Flamethrower + Minigun + Plasma Mayhem!"},
+    {"id": "spy", "name": "MI3 SPY OPS", "desc": "Sidearms, Riot Shields, Optical Camo & Lasers!"},
+]
+MP_MODE_BY_ID = {m["id"]: m for m in MP_GAME_MODES}
+MP_DURATION_OPTIONS = [60, 120, 210, 300, 480]  # 1:00, 2:00, 3:30, 5:00, 8:00
+MP_LIVES_OPTIONS = [3, 5, 7, 10, 0]  # 0 = Unlimited (INF)
+
+# Default Mini Militia Twin-Stick Mobile Touch Layout (480x270 canvas coordinates)
+DEFAULT_MOBILE_LAYOUT = {
+    "move_stick": {"x": 58, "y": 206, "r": 30, "label": "MOVE"},
+    "aim_stick": {"x": 418, "y": 204, "r": 32, "label": "AIM/FIRE"},
+    "jetpack": {"x": 438, "y": 134, "r": 18, "label": "JET"},
+    "jump": {"x": 388, "y": 152, "r": 16, "label": "JUMP"},
+    "fire": {"x": 356, "y": 216, "r": 17, "label": "FIRE"},
+    "shield": {"x": 114, "y": 222, "r": 15, "label": "SHLD"},
+    "crawl": {"x": 114, "y": 184, "r": 14, "label": "CRWL"},
+    "door": {"x": 240, "y": 226, "r": 16, "label": "DOOR"},
+    "power": {"x": 348, "y": 174, "r": 15, "label": "PWR"},
+    "weapon": {"x": 308, "y": 226, "r": 14, "label": "GUN"},
+}
 
 # Default Remappable Keybinds
 DEFAULT_KEYBINDS = {
@@ -93,7 +127,7 @@ WEAPONS = {
         "cooldown": 0.17,
         "damage": 2,
         "speed": 330.0,
-        "ammo": -1,  # infinite
+        "ammo": -1,
         "spread": 0.02,
         "pellets": 1,
         "color": (255, 235, 130),
@@ -343,8 +377,12 @@ POWERS = [
 POWER_BY_ID = {p["id"]: p for p in POWERS}
 
 
+def _copy_default_mobile_layout():
+    return {k: dict(v) for k, v in DEFAULT_MOBILE_LAYOUT.items()}
+
+
 class Settings:
-    """Manages keybinds, audio levels, and visual options across Desktop & Web."""
+    """Manages keybinds, audio levels, visual options, character preference & customizable mobile HUD."""
 
     def __init__(self):
         self.keybinds = dict(DEFAULT_KEYBINDS)
@@ -355,6 +393,10 @@ class Settings:
         self.particles_high = True
         self.nickname = "ETHAN"
         self.color_idx = 0
+        self.touch_mode = "auto"  # "auto" | "on" | "off"
+        self.mobile_scale = 1.0
+        self.mobile_opacity = 0.68
+        self.mobile_layout = _copy_default_mobile_layout()
         self.settings_path = os.path.join("data", "settings.json")
         self.load()
 
@@ -368,6 +410,10 @@ class Settings:
             "particles_high": self.particles_high,
             "nickname": self.nickname,
             "color_idx": self.color_idx,
+            "touch_mode": self.touch_mode,
+            "mobile_scale": self.mobile_scale,
+            "mobile_opacity": self.mobile_opacity,
+            "mobile_layout": self.mobile_layout,
         }
 
     def apply_dict(self, data):
@@ -386,13 +432,28 @@ class Settings:
         nick = str(data.get("nickname", self.nickname)).strip()[:10]
         if nick:
             self.nickname = nick.upper()
-        self.color_idx = int(data.get("color_idx", self.color_idx)) % len(PLAYER_COLORS)
+        self.color_idx = int(data.get("color_idx", self.color_idx)) % len(PLAYER_CHARACTERS)
+        tmode = str(data.get("touch_mode", self.touch_mode)).lower()
+        if tmode in ("auto", "on", "off"):
+            self.touch_mode = tmode
+        self.mobile_scale = max(0.70, min(1.45, float(data.get("mobile_scale", self.mobile_scale))))
+        self.mobile_opacity = max(0.30, min(0.95, float(data.get("mobile_opacity", self.mobile_opacity))))
+        ml = data.get("mobile_layout", {})
+        if isinstance(ml, dict):
+            for k, dflt in DEFAULT_MOBILE_LAYOUT.items():
+                if k in ml and isinstance(ml[k], dict):
+                    self.mobile_layout[k] = {
+                        "x": max(18, min(INTERNAL_W - 18, int(ml[k].get("x", dflt["x"])))),
+                        "y": max(18, min(INTERNAL_H - 18, int(ml[k].get("y", dflt["y"])))),
+                        "r": max(11, min(46, int(ml[k].get("r", dflt["r"])))),
+                        "label": dflt["label"],
+                    }
 
     def load(self):
         try:
             if IS_WEB:
                 import platform
-                raw = platform.window.localStorage.getItem("lutuputu_settings_v1")
+                raw = platform.window.localStorage.getItem("lutuputu_settings_v2") or platform.window.localStorage.getItem("lutuputu_settings_v1")
                 if raw:
                     self.apply_dict(json.loads(raw))
             elif os.path.exists(self.settings_path):
@@ -406,7 +467,7 @@ class Settings:
         try:
             if IS_WEB:
                 import platform
-                platform.window.localStorage.setItem("lutuputu_settings_v1", payload)
+                platform.window.localStorage.setItem("lutuputu_settings_v2", payload)
             else:
                 os.makedirs(os.path.dirname(self.settings_path), exist_ok=True)
                 with open(self.settings_path, "w", encoding="utf-8") as f:
@@ -421,6 +482,13 @@ class Settings:
         self.screen_shake = True
         self.mouse_aim = True
         self.particles_high = True
+        self.reset_mobile_layout()
+        self.save()
+
+    def reset_mobile_layout(self):
+        self.mobile_scale = 1.0
+        self.mobile_opacity = 0.68
+        self.mobile_layout = _copy_default_mobile_layout()
         self.save()
 
     def key_name(self, action):

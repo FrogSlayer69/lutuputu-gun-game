@@ -201,6 +201,27 @@ JS_WEBAUDIO_ENGINE = r"""
                     this._tone("square", 784, 784, 0.09, v * 0.9, 0.20);
                     this._tone("square", 1046, 1046, 0.22, v, 0.30);
                     break;
+                case "countdown_tick":
+                    // Warm, comforting marimba/bell chime for last 10..4 seconds
+                    this._tone("sine", 587.3, 587.3, 0.22, v * 0.65, 0);
+                    this._tone("triangle", 880.0, 880.0, 0.18, v * 0.38, 0.02);
+                    break;
+                case "countdown_low":
+                    // Gentle warm harmonic chime for 3..1 seconds
+                    this._tone("sine", 659.3, 659.3, 0.24, v * 0.72, 0);
+                    this._tone("triangle", 987.8, 987.8, 0.22, v * 0.48, 0.03);
+                    break;
+                case "countdown_end":
+                    // Soothing resolving major chord chime when match concludes!
+                    this._tone("sine", 523.3, 523.3, 0.38, v * 0.75, 0);
+                    this._tone("triangle", 659.3, 659.3, 0.36, v * 0.65, 0.06);
+                    this._tone("sine", 784.0, 784.0, 0.36, v * 0.65, 0.12);
+                    this._tone("triangle", 1046.5, 1046.5, 0.45, v * 0.70, 0.18);
+                    break;
+                case "host_crown":
+                    this._tone("triangle", 523.3, 784.0, 0.10, v * 0.75, 0);
+                    this._tone("sine", 784.0, 1046.5, 0.16, v * 0.80, 0.09);
+                    break;
             }
         },
 
@@ -393,6 +414,10 @@ class SoundManager:
         self._register("menu_move", self._tone(0.04, 620, 740, "square", vol=0.28))
         self._register("menu_select", self._tone(0.09, 520, 1040, "square", vol=0.38))
         self._register("win", self._tone(0.10, 523, 523, "square", vol=0.42) + self._tone(0.10, 659, 659, "square", vol=0.42) + self._tone(0.22, 1046, 1046, "square", vol=0.48))
+        self._register("countdown_tick", self._tone(0.18, 587, 587, "sine", vol=0.30, decay=2.4) + self._tone(0.14, 880, 880, "tri", vol=0.22, decay=2.6))
+        self._register("countdown_low", self._tone(0.20, 659, 659, "sine", vol=0.34, decay=2.2) + self._tone(0.18, 988, 988, "tri", vol=0.26, decay=2.4))
+        self._register("countdown_end", self._tone(0.14, 523, 523, "sine", vol=0.35) + self._tone(0.14, 659, 659, "tri", vol=0.34) + self._tone(0.28, 1046, 1046, "sine", vol=0.38, decay=2.0))
+        self._register("host_crown", self._tone(0.09, 523, 784, "tri", vol=0.35) + self._tone(0.14, 784, 1046, "sine", vol=0.38))
 
     def start_music(self):
         if not self.enabled:

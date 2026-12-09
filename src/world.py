@@ -18,6 +18,7 @@ from src.config import (
     WEAPON_ORDER,
     POWERS,
     POWER_BY_ID,
+    MP_MODE_BY_ID,
 )
 from src.entities import Projectile, Agent, Enemy
 from src.vfx import LightningArc, Shockwave
@@ -300,7 +301,20 @@ class Room:
 class CombatWorld:
     """Simulates multi-room combat, doors, Mini-People, Mini-Militia scoring/timer, & multiplayer sync."""
 
-    def __init__(self, level_data, mode, settings, assets, audio, vfx, local_slot=0, bot_difficulty="easy"):
+    def __init__(
+        self,
+        level_data,
+        mode,
+        settings,
+        assets,
+        audio,
+        vfx,
+        local_slot=0,
+        bot_difficulty="easy",
+        game_mode="dm",
+        match_duration=210,
+        mp_lives=5,
+    ):
         self.level_data = level_data
         self.mode = mode
         self.settings = settings
@@ -309,6 +323,8 @@ class CombatWorld:
         self.vfx = vfx
         self.local_slot = local_slot
         self.bot_difficulty = bot_difficulty  # "easy" (default!) or "normal"
+        self.game_mode = game_mode if game_mode in MP_MODE_BY_ID else "dm"
+        self.unlimited_lives = (mode == "multiplayer" and (self.game_mode == "brawl" or int(mp_lives) <= 0))
 
         self.title = level_data.get("name", "FACILITY")
         self.rooms = {int(r["id"]): Room(r) for r in level_data["rooms"]}
@@ -324,7 +340,9 @@ class CombatWorld:
         self.room_wipe_timer = 0.0
         self.room_wipe_label = ""
         self.clock_time = 0.0
-        self.match_timer = 210.0  # 3:30 Mini Militia timed battle!
+        self.match_timer = float(max(20, int(match_duration)))
+        self.last_countdown_sec = -1
+        self.post_match_timer = 5.5
         self.killfeed = []
 
         self.match_over = False
@@ -340,7 +358,7 @@ class CombatWorld:
                 self.enemies.append(Enemy(self.next_enemy_id, e["kind"], e["x"], e["y"], room_id=rid))
                 self.next_enemy_id += 1
 
-    def add_agent(self, slot_id, name, color, lives=5, is_bot=False, is_remote=False):
+    def add_agent(self, slot_id, name, color, lives=5, is_bot=False, is_remote=False, char_idx=None):
         """Spawn ALL players in start_room (Room 0) at clear visible positions so players IMMEDIATELY see each other!"""
         start_room = int(self.level_data.get("start_room", 0))
         if start_room not in self.rooms:
@@ -349,15 +367,38 @@ class CombatWorld:
         sx, sy = spawns[slot_id % len(spawns)]
         if len(spawns) == 1 and slot_id > 0:
             sx = min(self.rooms[start_room].pixel_w - 48, sx + slot_id * 36)
-        ag = Agent(slot_id, name, color, sx, sy, room_id=start_room, lives=lives, is_bot=is_bot, is_remote=is_remote)
+        eff_lives = 99 if self.unlimited_lives else max(1, int(lives))
+        ag = Agent(
+            slot_id, name, color, sx, sy, room_id=start_room, lives=eff_lives,
+            is_bot=is_bot, is_remote=is_remote, char_idx=char_idx,
+        )
         if self.mode == "multiplayer":
             ag.give_power("spread_bullet")
             ag.give_power("phase_dash")
             ag.give_power("double_jump")
+            ag.apply_mode_loadout(self.game_mode)
         self.agents[slot_id] = ag
         if slot_id == self.local_slot:
             self.snap_camera_to(ag)
         return ag
+
+    def is_near_interactable(self, agent):
+        if not agent or not agent.alive:
+            return False
+        room = self.rooms.get(agent.room_id)
+        if not room:
+            return False
+        for term in room.terminals:
+            if not term.get("hacked") and math.hypot((term["x"] + 7) - agent.cx, (term["y"] + 10) - agent.cy) <= 24.0:
+                return True
+        if room.exit_door and self.mode in ("singleplayer", "editor_test"):
+            ed = room.exit_door
+            if math.hypot((ed["x"] + 10) - agent.cx, (ed["y"] + 14) - agent.cy) <= 24.0:
+                return True
+        for door in room.doors:
+            if math.hypot((door["x"] + 10) - agent.cx, (door["y"] + 14) - agent.cy) <= 24.0:
+                return True
+        return False
 
     def get_agent(self, slot_id):
         return self.agents.get(slot_id)
@@ -388,7 +429,10 @@ class CombatWorld:
         if len(self.killfeed) > 4:
             self.killfeed.pop(0)
 
-    def spawn_projectile(self, owner_id, team, room_id, x, y, vx, vy, damage, kind="bullet", color=(255, 235, 130), bounces=0, pierce=False, homing=False):
+    def spawn_projectile(
+        self, owner_id, team, room_id, x, y, vx, vy, damage,
+        kind="bullet", color=(255, 235, 130), bounces=0, pierce=False, homing=False, from_network=False,
+    ):
         if room_id in self.rooms:
             self.rooms[room_id].loud_noise_timer = 0.4
         p = Projectile(
@@ -397,7 +441,8 @@ class CombatWorld:
         )
         self.next_proj_id += 1
         self.projectiles.append(p)
-        if owner_id == self.local_slot and self.mode == "multiplayer":
+        shooter_ag = self.get_agent(owner_id)
+        if self.mode == "multiplayer" and not from_network and shooter_ag is not None and not shooter_ag.is_remote:
             self.net_events_out.append({
                 "t": "shot",
                 "slot": owner_id,
@@ -413,7 +458,7 @@ class CombatWorld:
             })
         return p
 
-    def fire_railgun(self, agent, mx, my, angle, damage):
+    def fire_railgun(self, agent, mx, my, angle, damage, from_network=False):
         room = self.rooms[agent.room_id]
         room.loud_noise_timer = 0.6
         step = 6.0
@@ -453,7 +498,7 @@ class CombatWorld:
                 b["alive"] = False
                 self._explode_at(agent.room_id, b["x"] + 6, b["y"] + 8, 42.0, 8, agent.slot_id)
 
-        if agent.slot_id == self.local_slot and self.mode == "multiplayer":
+        if not agent.is_remote and not from_network and self.mode == "multiplayer":
             self.net_events_out.append({
                 "t": "rail",
                 "slot": agent.slot_id,
@@ -473,7 +518,7 @@ class CombatWorld:
         t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
         return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
 
-    def trigger_emp(self, agent):
+    def trigger_emp(self, agent, from_network=False):
         room = self.rooms[agent.room_id]
         room.emp_disabled_timer = 8.0
         radius = 135.0
@@ -481,6 +526,9 @@ class CombatWorld:
         if self.local_agent and agent.room_id == self.local_agent.room_id:
             self.vfx.shockwaves.append(Shockwave(agent.cx, agent.cy, max_radius=radius, speed=320.0, color=(85, 255, 200)))
             self.vfx.add_text(agent.cx, agent.y - 12, "EMP BLAST!", (85, 255, 200))
+
+        if not agent.is_remote and not from_network and self.mode == "multiplayer":
+            self.net_events_out.append({"t": "emp", "slot": agent.slot_id, "room": agent.room_id})
 
         for p in self.projectiles:
             if p.alive and p.room_id == agent.room_id and p.owner_id != agent.slot_id:
@@ -611,14 +659,14 @@ class CombatWorld:
                     self.room_wipe_timer = 0.22
                     self.room_wipe_label = dest_room.name
                     self.snap_camera_to(agent)
-                    if self.mode == "multiplayer":
-                        self.net_events_out.append({
-                            "t": "door",
-                            "slot": agent.slot_id,
-                            "room": target_rid,
-                            "x": round(agent.x, 1),
-                            "y": round(agent.y, 1),
-                        })
+                if not agent.is_remote and self.mode == "multiplayer":
+                    self.net_events_out.append({
+                        "t": "door",
+                        "slot": agent.slot_id,
+                        "room": target_rid,
+                        "x": round(agent.x, 1),
+                        "y": round(agent.y, 1),
+                    })
                 return True
         return False
 
@@ -685,7 +733,7 @@ class CombatWorld:
                 self._explode_at(room_id, b["x"] + 6, b["y"] + 8, 42.0, 8, owner_slot)
 
     def _build_bot_input(self, bot, dt):
-        """Human-like, fun, approachable Bot AI (Easy mode default: burst pauses + aim wobble!)."""
+        """Human-like Mini Militia Bot AI with smooth Jetpack aerial dogfights, burst pauses & aim wobble!"""
         inp = {
             "left": False, "right": False, "up": False, "down": False,
             "crawl_pressed": False, "crawl_held": False, "crawl_released": False,
@@ -702,15 +750,26 @@ class CombatWorld:
         easy = (self.bot_difficulty == "easy")
         bot.bot_think_timer -= dt
         bot.bot_fire_burst -= dt
+        bot.bot_fly_cooldown -= dt
+        if bot.bot_fly_timer > 0:
+            bot.bot_fly_timer = max(0.0, bot.bot_fly_timer - dt)
+
         if bot.bot_think_timer <= 0:
             bot.bot_think_timer = random.uniform(0.55, 1.05) if easy else random.uniform(0.35, 0.70)
             bot.bot_strafe = random.choice([-1, 0, 1]) if easy else random.choice([-1, 1])
             spread_lim = 0.30 if easy else 0.14
             bot.bot_aim_offset = random.uniform(-spread_lim, spread_lim)
-            # Fire in short bursts with generous breathing room in Easy mode!
             bot.bot_fire_burst = random.uniform(0.28, 0.48) if easy else random.uniform(0.45, 0.70)
 
         room = self.rooms[bot.room_id]
+        # Detect hazard/pit directly ahead so bots automatically fly over water, spikes, and gaps!
+        move_sign = 1 if bot.facing >= 0 else -1
+        probe_x = max(8.0, min(room.pixel_w - 8.0, bot.cx + move_sign * 18.0))
+        hazard_ahead = room.touches_hazard(pygame.Rect(int(probe_x - 4), int(bot.y + bot.h - 4), 8, 12))
+        wall_ahead = bot.on_ground and room.is_solid_px(bot.cx + move_sign * 13.0, bot.y + bot.h - 6.0)
+        if (hazard_ahead or wall_ahead) and bot.jetpack_fuel > 18.0:
+            bot.bot_fly_timer = max(bot.bot_fly_timer, 0.65)
+
         same_room_foes = [
             a for a in self.agents.values()
             if a.slot_id != bot.slot_id and a.alive and a.room_id == bot.room_id and a.camo_timer <= 0
@@ -735,9 +794,13 @@ class CombatWorld:
                 inp["right"] = bot.bot_strafe > 0
                 inp["left"] = bot.bot_strafe < 0
 
-            if dy < -28.0 and bot.jetpack_fuel > 32.0 and (not easy or random.random() < 0.45):
-                inp["jetpack"] = True
-            elif random.random() < 0.018 and bot.on_ground:
+            # Mini Militia Aerial Jetpack Sorties: fly up to high opponents OR launch periodic aerial dogfights!
+            if dy < -20.0 and bot.jetpack_fuel > 24.0:
+                bot.bot_fly_timer = max(bot.bot_fly_timer, 0.55)
+            elif bot.bot_fly_cooldown <= 0 and bot.jetpack_fuel > 45.0:
+                bot.bot_fly_timer = random.uniform(0.75, 1.35) if easy else random.uniform(0.95, 1.65)
+                bot.bot_fly_cooldown = random.uniform(2.6, 4.4) if easy else random.uniform(1.8, 3.2)
+            elif random.random() < 0.015 and bot.on_ground:
                 inp["jump_pressed"] = True
 
             if not easy and bot.hp <= 6 and not bot.shield_up and bot.shield_durability > 40 and random.random() < 0.03:
@@ -767,12 +830,21 @@ class CombatWorld:
                 inp["right"] = dx > 6
                 inp["left"] = dx < -6
                 inp["aim_angle"] = 0.0 if dx >= 0 else math.pi
-                if dy < -20 and bot.jetpack_fuel > 20:
-                    inp["jetpack"] = True
-                elif abs(dx) > 10 and bot.on_ground and room.is_solid_px(bot.cx + (12 if dx > 0 else -12), bot.y + bot.h - 4):
-                    inp["jump_pressed"] = True
-                if want_door and math.hypot(dx, dy) <= 18.0:
+                if dy < -16 and bot.jetpack_fuel > 18:
+                    bot.bot_fly_timer = max(bot.bot_fly_timer, 0.50)
+                elif bot.bot_fly_cooldown <= 0 and bot.jetpack_fuel > 55:
+                    bot.bot_fly_timer = 0.65
+                    bot.bot_fly_cooldown = random.uniform(2.8, 4.5)
+                if want_door and math.hypot(dx, dy) <= 20.0:
                     inp["door_pressed"] = True
+
+        # Smooth Jetpack Altitude Feathering (hovers mid-air without slamming ceiling!)
+        if bot.bot_fly_timer > 0 and bot.jetpack_fuel > 10.0:
+            ceiling_near = bot.y < 34.0 or room.is_solid_px(bot.cx, max(4.0, bot.y - 12.0))
+            if not ceiling_near and bot.vy > -118.0:
+                inp["jetpack"] = True
+        elif bot.bot_fly_timer > 0 and bot.jetpack_fuel <= 10.0:
+            bot.bot_fly_timer = 0.0
 
         if bot.crawling and bot.can_stand_up(room):
             inp["crawl_pressed"] = True
@@ -788,6 +860,7 @@ class CombatWorld:
         self.killfeed = [k for k in self.killfeed if k[1] > 0]
 
         if self.match_over:
+            self.post_match_timer = max(0.0, self.post_match_timer - dt)
             self.vfx.update(dt)
             return
 
@@ -795,11 +868,17 @@ class CombatWorld:
             self.vfx.hitstop = max(0.0, self.vfx.hitstop - dt)
             return
 
-        # Mini Militia Match Countdown Timer in Multiplayer!
+        # Mini Militia Match Countdown Timer + Comforting Final 10-Second Chimes!
         if self.mode == "multiplayer":
             self.match_timer = max(0.0, self.match_timer - dt)
+            if 0.0 < self.match_timer <= 10.0:
+                sec_left = int(math.ceil(self.match_timer))
+                if 1 <= sec_left <= 10 and sec_left != self.last_countdown_sec:
+                    self.last_countdown_sec = sec_left
+                    self.audio.play("countdown_low" if sec_left <= 3 else "countdown_tick")
             if self.match_timer <= 0:
-                self._finish_mp_by_score()
+                self.audio.play("countdown_end")
+                self._finish_mp_by_score(play_win_sound=False)
                 return
 
         la = self.local_agent
@@ -827,7 +906,7 @@ class CombatWorld:
 
         for slot_id, ag in list(self.agents.items()):
             room = self.rooms[ag.room_id]
-            frames = self.assets.get_agent_frames(ag.color)
+            frames = self.assets.get_agent_frames(ag.char_idx)
             if ag.is_remote:
                 ag.idle_timer += dt
                 if ag.hit_flash_timer > 0:
@@ -987,22 +1066,30 @@ class CombatWorld:
             if self.mode == "singleplayer" and not la.alive and la.lives <= 0:
                 self.match_over = True
                 self.victory = False
-            elif self.mode == "multiplayer" and len(self.agents) >= 2:
+            elif self.mode == "multiplayer" and not self.unlimited_lives and len(self.agents) >= 2:
                 contenders = [a for a in self.agents.values() if a.alive or a.lives > 0]
                 if len(contenders) <= 1:
                     self._finish_mp_by_score(last_standing=contenders[0] if contenders else None)
 
-    def _finish_mp_by_score(self, last_standing=None):
+    def _finish_mp_by_score(self, last_standing=None, play_win_sound=True):
+        if self.match_over:
+            return
         self.match_over = True
-        if last_standing is not None:
+        self.post_match_timer = 5.5
+        if last_standing is not None and not self.unlimited_lives:
             last_standing.score += 150  # Survival bonus!
-        ranked = sorted(self.agents.values(), key=lambda a: (a.lives > 0, a.score, a.kills, a.lives), reverse=True)
+        ranked = sorted(
+            self.agents.values(),
+            key=lambda a: (self.unlimited_lives or a.lives > 0, a.score, a.kills, a.lives),
+            reverse=True,
+        )
         if ranked:
             self.winner_name = ranked[0].name
             self.victory = (ranked[0].slot_id == self.local_slot)
         else:
             self.winner_name = "DRAW"
-        self.audio.play("win")
+        if play_win_sound:
+            self.audio.play("win")
 
     def _chain_tesla_enemies(self, room_id, primary, dmg, shooter):
         chained = 0
@@ -1260,7 +1347,8 @@ class CombatWorld:
             if flash:
                 surf.blit(self.assets.hearts["flash"], (hx, hy))
 
-        self.assets.draw_text(surf, f"x{la.lives} LIVES", 112, 12, PALETTE["ui_gold"], size="sm")
+        lv_str = "INF LIVES" if self.unlimited_lives else f"x{la.lives} LIVES"
+        self.assets.draw_text(surf, lv_str, 112, 12, PALETTE["ui_gold"], size="sm")
 
         # Shield Bar
         sh_x, sh_y, sh_w = 8, 21, 70
@@ -1285,13 +1373,21 @@ class CombatWorld:
             status_line += f" | KEY x{la.keycards}"
         self.assets.draw_text(surf, status_line, 8, 33, PALETTE["ui_green"] if la.crawling else PALETTE["white"], size="sm")
 
-        # Top-Center Mini Militia Match Timer & Leader Pill (Multiplayer)
+        # Top-Center Mini Militia Match Timer & Mode Pill (Multiplayer)
         if self.mode == "multiplayer":
-            mins = int(self.match_timer) // 60
-            secs = int(self.match_timer) % 60
-            pygame.draw.rect(surf, (12, 15, 26), (INTERNAL_W // 2 - 58, 4, 116, 18), border_radius=3)
-            pygame.draw.rect(surf, PALETTE["ui_accent"], (INTERNAL_W // 2 - 58, 4, 116, 18), 1, border_radius=3)
-            self.assets.draw_text(surf, f"TIME {mins:02d}:{secs:02d}", INTERNAL_W // 2, 13, PALETTE["ui_gold"], size="sm", center=True)
+            disp_t = max(0, int(math.ceil(self.match_timer)))
+            mins = disp_t // 60
+            secs = disp_t % 60
+            final_ten = (0 < self.match_timer <= 10.0)
+            mode_short = MP_MODE_BY_ID.get(self.game_mode, {"name": "DM"})["name"].split()[0][:6]
+            pill_w = 132
+            pill_r = pygame.Rect(INTERNAL_W // 2 - pill_w // 2, 4, pill_w, 19)
+            bg_c = (32, 26, 14) if (final_ten and int(self.clock_time * 4) % 2 == 0) else (12, 15, 26)
+            bd_c = PALETTE["ui_gold"] if final_ten else PALETTE["ui_accent"]
+            pygame.draw.rect(surf, bg_c, pill_r, border_radius=3)
+            pygame.draw.rect(surf, bd_c, pill_r, 2 if final_ten else 1, border_radius=3)
+            t_col = (255, 236, 130) if final_ten else PALETTE["ui_gold"]
+            self.assets.draw_text(surf, f"{mode_short} {mins:02d}:{secs:02d}", INTERNAL_W // 2, 13, t_col, size="sm", center=True)
 
         # Bottom-Left Weapon & Power Cards
         pygame.draw.rect(surf, (12, 15, 26), (4, INTERNAL_H - 28, 224, 24), border_radius=3)
@@ -1344,8 +1440,9 @@ class CombatWorld:
                 self.assets.draw_text(surf, f"{self.fps_display}FPS | PING {self.ping_display}ms", INTERNAL_W - 6, sy, pcol, size="sm", right=True)
                 sy += 11
             for rank_i, ag in enumerate(sorted(self.agents.values(), key=lambda a: (a.score, a.kills, a.lives), reverse=True)):
-                col = ag.color if ag.lives > 0 else PALETTE["muted"]
-                txt = f"#{rank_i + 1} {ag.name[:8]} {ag.score}PT K:{ag.kills} L:{ag.lives}"
+                col = ag.color if (self.unlimited_lives or ag.lives > 0) else PALETTE["muted"]
+                l_tag = "" if self.unlimited_lives else f" L:{ag.lives}"
+                txt = f"#{rank_i + 1} {ag.name[:8]} {ag.score}PT K:{ag.kills}{l_tag}"
                 self.assets.draw_text(surf, txt, INTERNAL_W - 6, sy, col, size="sm", right=True)
                 sy += 11
         else:

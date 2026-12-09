@@ -8,7 +8,7 @@ import json
 import math
 import os
 import pygame
-from src.config import TILE_SIZE, INTERNAL_W, INTERNAL_H
+from src.config import TILE_SIZE, INTERNAL_W, INTERNAL_H, PLAYER_CHARACTERS
 
 
 def add_pixel_outline(surf, outline_color=(10, 12, 20)):
@@ -544,22 +544,42 @@ class AssetBank:
 
         return guns
 
-    def get_agent_frames(self, team_color):
-        """Build rich, fluid, 100% opaque Agent animations pre-baked for Right, Left, and Hit-Flash!
+    def get_agent_frames(self, char_or_color):
+        """Build 8 distinct playable Character archetypes pre-baked for Right, Left, and Hit-Flash!
+        Accepts either `char_idx` (int 0..7) or RGB `team_color` tuple.
         Boot soles sit at the exact bottom pixel of the surface so characters stand flush on the ground!
         """
-        if team_color in self.agent_cache:
-            return self.agent_cache[team_color]
+        if isinstance(char_or_color, int):
+            spec = PLAYER_CHARACTERS[char_or_color % len(PLAYER_CHARACTERS)]
+            cache_key = ("char", spec["id"])
+            team_color = spec["color"]
+            style = spec["style"]
+        else:
+            team_color = tuple(char_or_color)
+            matched = next((c for c in PLAYER_CHARACTERS if c["color"] == team_color), None)
+            style = matched["style"] if matched else "spy"
+            cache_key = ("col", team_color, style)
 
-        dark_suit = (34, 42, 60)
-        mid_suit = (58, 70, 98)
-        boots = (22, 26, 38)
-        skin = (242, 196, 158)
-        jetpack_col = (132, 146, 168)
+        if cache_key in self.agent_cache:
+            return self.agent_cache[cache_key]
+
+        # Distinct outfit palettes per character archetype!
+        suit_palettes = {
+            "spy": ((32, 42, 62), (56, 72, 102), (22, 26, 38), (242, 196, 158)),
+            "commando": ((52, 28, 34), (84, 44, 50), (28, 20, 22), (226, 174, 136)),
+            "ranger": ((28, 52, 34), (48, 86, 54), (34, 28, 20), (235, 188, 148)),
+            "phantom": ((24, 24, 30), (46, 44, 54), (60, 50, 24), (240, 210, 165)),
+            "valkyrie": ((48, 26, 68), (82, 46, 112), (34, 20, 48), (248, 204, 176)),
+            "titan": ((46, 64, 88), (168, 192, 218), (34, 46, 64), (236, 194, 160)),
+            "pyro": ((58, 34, 22), (108, 60, 28), (32, 24, 22), (232, 182, 142)),
+            "ninja": ((20, 30, 36), (34, 52, 60), (16, 22, 28), (238, 194, 158)),
+        }
+        dark_suit, mid_suit, boots, skin = suit_palettes.get(style, suit_palettes["spy"])
+        jetpack_col = (132, 146, 168) if style != "titan" else (190, 210, 232)
         bright_band = (
-            min(255, team_color[0] + 45),
-            min(255, team_color[1] + 45),
-            min(255, team_color[2] + 45),
+            min(255, team_color[0] + 55),
+            min(255, team_color[1] + 55),
+            min(255, team_color[2] + 55),
         )
 
         raw = {"idle": [], "run": [], "jump_up": [], "jump_fall": [], "fly": [], "crawl": []}
@@ -568,34 +588,91 @@ class AssetBank:
             # Jetpack on back (twin metallic cylinders)
             jx = 2 + lean_x
             pygame.draw.rect(s, jetpack_col, (jx, 6 + bob, 3, 7))
-            pygame.draw.line(s, (185, 200, 222), (jx + 1, 6 + bob), (jx + 1, 11 + bob))
+            pygame.draw.line(s, (195, 210, 232), (jx + 1, 6 + bob), (jx + 1, 11 + bob))
             nozzle_col = (255, 210, 75) if jet_glow else (225, 115, 35)
             s.set_at((jx + 1, 13 + bob), nozzle_col)
             if jet_glow:
                 s.set_at((jx, 14 + bob), (255, 145, 35))
                 s.set_at((jx + 2, 14 + bob), (255, 240, 150))
 
-            # Flowing Contra Headband Ribbon
             hx = 5 + lean_x
             hy = 1 + bob
-            pygame.draw.line(s, team_color, (hx - 3, hy + 1 + ribbon_wave), (hx, hy))
-            s.set_at((hx - 4, hy + 2 + ribbon_wave), bright_band)
-
-            # Head & Glowing Tactical Spy Visor
-            pygame.draw.rect(s, skin, (hx, hy, 6, 5))
-            pygame.draw.rect(s, team_color, (hx, hy, 6, 2))
-            s.set_at((hx + 1, hy), bright_band)
-            pygame.draw.rect(s, (18, 24, 36), (hx + 2, hy + 2, 4, 2))
-            s.set_at((hx + 4, hy + 2), team_color)
-            s.set_at((hx + 5, hy + 2), (240, 255, 255))
-
-            # Armored Tactical Vest Torso
             tx = 5 + lean_x
             ty = 6 + bob
+
+            # Archetype-specific Headgear, Hair, Visor & Armor Silhouette!
+            if style == "commando":
+                # Crimson slanted Beret + Tactical Sunglasses + Diagonal Bandolier
+                pygame.draw.rect(s, skin, (hx, hy + 1, 6, 4))
+                pygame.draw.rect(s, team_color, (hx - 1, hy, 7, 2))
+                s.set_at((hx, hy), bright_band)
+                pygame.draw.rect(s, (16, 18, 26), (hx + 2, hy + 2, 4, 2))
+                s.set_at((hx + 4, hy + 2), (255, 190, 90))
+            elif style == "ranger":
+                # Jungle Combat Helmet + Twin Glowing Lime NVG Goggles
+                pygame.draw.rect(s, skin, (hx, hy + 2, 6, 3))
+                pygame.draw.rect(s, (56, 98, 58), (hx - 1, hy, 7, 3))
+                s.set_at((hx + 3, hy + 2), team_color)
+                s.set_at((hx + 5, hy + 2), bright_band)
+            elif style == "phantom":
+                # Dark Ballistic Hood + Golden Skull/Ghost Visor Mask
+                pygame.draw.rect(s, dark_suit, (hx, hy, 6, 5))
+                pygame.draw.rect(s, team_color, (hx + 2, hy + 1, 4, 3))
+                s.set_at((hx + 3, hy + 2), (24, 22, 30))
+                s.set_at((hx + 5, hy + 2), (255, 250, 210))
+            elif style == "valkyrie":
+                # Flowing Neon Magenta Ponytail + Cyber Visor
+                pygame.draw.line(s, team_color, (hx - 3, hy + 1 + ribbon_wave), (hx, hy + 1))
+                pygame.draw.line(s, bright_band, (hx - 4, hy + 3 + ribbon_wave), (hx - 2, hy + 2))
+                pygame.draw.rect(s, skin, (hx, hy + 1, 6, 4))
+                pygame.draw.rect(s, team_color, (hx, hy, 6, 2))
+                pygame.draw.line(s, (40, 245, 255), (hx + 2, hy + 2), (hx + 5, hy + 2))
+            elif style == "titan":
+                # Heavy Arctic Riot Helmet + Glowing T-Visor
+                pygame.draw.rect(s, (215, 232, 248), (hx, hy, 6, 5))
+                pygame.draw.line(s, team_color, (hx + 2, hy + 2), (hx + 5, hy + 2))
+                pygame.draw.line(s, (28, 42, 64), (hx + 4, hy + 2), (hx + 4, hy + 4))
+            elif style == "pyro":
+                # Flame Mohawk Crest + Industrial Respirator Mask & Goggles
+                pygame.draw.line(s, (255, 220, 70), (hx + 1, max(0, hy - 1)), (hx + 4, max(0, hy - 1)))
+                pygame.draw.rect(s, team_color, (hx + 1, hy, 4, 2))
+                pygame.draw.rect(s, (46, 48, 58), (hx, hy + 1, 6, 4))
+                s.set_at((hx + 3, hy + 2), (255, 225, 95))
+                s.set_at((hx + 5, hy + 2), (255, 110, 35))
+            elif style == "ninja":
+                # Shinobi Face Mask + Long Flowing Mint Headband Tails
+                pygame.draw.line(s, team_color, (hx - 4, hy + 2 + ribbon_wave), (hx, hy + 1))
+                s.set_at((hx - 4, hy + 1 + ribbon_wave), bright_band)
+                pygame.draw.rect(s, dark_suit, (hx, hy, 6, 5))
+                pygame.draw.line(s, skin, (hx + 2, hy + 2), (hx + 5, hy + 2))
+                s.set_at((hx + 4, hy + 2), team_color)
+                pygame.draw.line(s, team_color, (hx, hy + 1), (hx + 5, hy + 1))
+            else:
+                # ETHAN Classic Cyber Spy: Flowing Headband + Glowing Tactical Spy Visor
+                pygame.draw.line(s, team_color, (hx - 3, hy + 1 + ribbon_wave), (hx, hy))
+                s.set_at((hx - 4, hy + 2 + ribbon_wave), bright_band)
+                pygame.draw.rect(s, skin, (hx, hy, 6, 5))
+                pygame.draw.rect(s, team_color, (hx, hy, 6, 2))
+                s.set_at((hx + 1, hy), bright_band)
+                pygame.draw.rect(s, (18, 24, 36), (hx + 2, hy + 2, 4, 2))
+                s.set_at((hx + 4, hy + 2), team_color)
+                s.set_at((hx + 5, hy + 2), (240, 255, 255))
+
+            # Armored Tactical Vest Torso with archetype trim
             pygame.draw.rect(s, dark_suit, (tx, ty, 6, 8))
             pygame.draw.rect(s, mid_suit, (tx + 1, ty + 1, 4, 5))
-            pygame.draw.line(s, team_color, (tx + 1, ty + 3), (tx + 4, ty + 3))
-            pygame.draw.line(s, (95, 110, 140), (tx, ty + 7), (tx + 5, ty + 7))  # utility belt
+            if style == "commando":
+                pygame.draw.line(s, (220, 185, 95), (tx + 1, ty + 1), (tx + 4, ty + 5))
+            elif style == "titan":
+                pygame.draw.rect(s, team_color, (tx - 1, ty, 2, 3))  # heavy shoulder pauldron
+                pygame.draw.line(s, team_color, (tx + 1, ty + 2), (tx + 4, ty + 2))
+            elif style == "pyro":
+                pygame.draw.line(s, (255, 210, 60), (tx + 1, ty + 2), (tx + 4, ty + 2))
+                pygame.draw.line(s, team_color, (tx + 1, ty + 4), (tx + 4, ty + 4))
+            else:
+                pygame.draw.line(s, team_color, (tx + 1, ty + 3), (tx + 4, ty + 3))
+            belt_col = team_color if style in ("ninja", "phantom") else (95, 110, 140)
+            pygame.draw.line(s, belt_col, (tx, ty + 7), (tx + 5, ty + 7))
 
         # 1. Idle Breathing (2 frames, 16x21 base -> boots flush on row 20!)
         for f in range(2):
@@ -675,7 +752,7 @@ class AssetBank:
             pack["flash_r"][state_key] = [white_flash_copy(sp) for sp in flist]
             pack["flash_l"][state_key] = [white_flash_copy(sp) for sp in pack["l"][state_key]]
 
-        self.agent_cache[team_color] = pack
+        self.agent_cache[cache_key] = pack
         return pack
 
     def _build_enemies(self):

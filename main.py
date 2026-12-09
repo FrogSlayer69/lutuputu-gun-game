@@ -3,7 +3,13 @@
 #  "pygame-ce",
 # ]
 # ///
-"""Lutuputu Gun Game — Pygbag & Desktop Async Main Loop, Menus, Keybind Options, Map Voting Lobby & Gameplay."""
+"""Lutuputu Gun Game — Pygbag & Desktop Async Main Loop:
+- Menus with smooth Desktop-Only UI Entrance & Hover Animations (auto-disabled on Mobile phones!).
+- Browser & Desktop Fullscreen button on all menus and HUD.
+- Phone Auto-Detection + Mini Militia Twin-Stick Touch Controls + Interactive Mobile Control Editor in Options.
+- Global Cloudflare Durable Object Multiplayer Rooms: 8 Non-Matching Characters (+ Random), Host Transfer,
+  Host Game-Mode / Match-Timer / Lives / Bots Customization, Map Voting, & Auto-Return to Room Menu after Match.
+"""
 import asyncio
 import copy
 import math
@@ -14,6 +20,7 @@ import pygame
 from src.config import (
     GAME_TITLE,
     GAME_SUBTITLE,
+    CREDITS_TEXT,
     INTERNAL_W,
     INTERNAL_H,
     WINDOW_W,
@@ -21,7 +28,12 @@ from src.config import (
     FPS,
     IS_WEB,
     PALETTE,
+    PLAYER_CHARACTERS,
     PLAYER_COLORS,
+    MP_GAME_MODES,
+    MP_MODE_BY_ID,
+    MP_DURATION_OPTIONS,
+    MP_LIVES_OPTIONS,
     KEYBIND_LABELS,
     WEAPON_ORDER,
     DEFAULT_SP_LIVES,
@@ -35,18 +47,17 @@ from src.world import CombatWorld
 from src.levels import SINGLEPLAYER_LEVELS, MULTIPLAYER_MAPS, load_custom_levels
 from src.net import RoomNetworkManager
 from src.editor import LevelEditor
-
-CREDITS_TEXT = "Developed by Omio Kun & Shahriar Khadem"
+from src.touch import MobileTouchController, MobileControlEditor
 
 
 class LutuputuGame:
-    """Top-level game state machine driving Menu, Options, Singleplayer, Mini-Militia Multiplayer & Level Editor."""
+    """Top-level game state machine driving Menu, Options, Mobile Control Editor, Singleplayer, MP Rooms & Level Editor."""
 
     def __init__(self):
         pygame.init()
-        pygame.display.set_caption(f"{GAME_TITLE} — {GAME_SUBTITLE}")
+        pygame.display.set_caption(f"{GAME_TITLE} - {GAME_SUBTITLE}")
         self.screen = pygame.display.set_mode((WINDOW_W, WINDOW_H))
-        pygame.mouse.set_visible(False)  # Replaced by ultra-visible Neon Tactical Crosshair Cursor!
+        pygame.mouse.set_visible(False)
         self.canvas = pygame.Surface((INTERNAL_W, INTERNAL_H))
         self.shake_buf = pygame.Surface((WINDOW_W, WINDOW_H))
         self.clock = pygame.time.Clock()
@@ -58,6 +69,8 @@ class LutuputuGame:
         self.vfx = VFXManager(self.settings)
         self.net = RoomNetworkManager()
         self.editor = LevelEditor(self.assets, self.audio)
+        self.touch = MobileTouchController(self.settings)
+        self.touch_editor = MobileControlEditor(self.settings, self.assets, self.audio)
 
         self.running = True
         self.state = "main_menu"
@@ -65,6 +78,14 @@ class LutuputuGame:
         self.menu_cursor = 0
         self.bg_time = 0.0
         self.music_started = False
+
+        # Desktop-only UI transition & hover animation state (disabled automatically on mobile!)
+        self.ui_anim_t = 0.0
+        self.overlay_anim_t = 0.0
+        self.was_match_over = False
+        self.ui_click_guard = 0.0
+        self.btn_hover_lerp = {}
+        self._last_dt = 1.0 / 60.0
 
         self.menu_embers = [
             [random.uniform(0, INTERNAL_W), random.uniform(0, INTERNAL_H), random.uniform(10, 28), random.uniform(1, 2)]
@@ -79,10 +100,15 @@ class LutuputuGame:
         self.sp_scroll = 0
         self.mp_map_index = 0
         self.mp_bot_count = 1
-        self.mp_bot_diff = "easy"  # Easy fun bots by default!
+        self.mp_bot_diff = "easy"
+        self.mp_game_mode = "dm"
+        self.mp_duration = 210
+        self.mp_lives = DEFAULT_MP_LIVES
+        self.mp_random_char = True
         self.join_code_input = ""
         self.editing_nick = False
         self.exit_banner_timer = 0.0
+        self.lobby_return_sent = False
 
         self.world = None
         self.mouse_world_moved_timer = 0.0
@@ -90,6 +116,27 @@ class LutuputuGame:
 
         self.just_pressed_actions = set()
         self.just_released_actions = set()
+
+    def _set_state(self, new_state):
+        if self.state != new_state:
+            self.state = new_state
+            self.ui_anim_t = 0.0
+            self.overlay_anim_t = 0.0
+            self.ui_click_guard = 0.12
+            self.btn_hover_lerp.clear()
+
+    def _ui_ease(self, delay=0.0, duration=0.28):
+        """Smooth cubic ease-out for Desktop UI; returns 1.0 immediately on mobile devices!"""
+        if self.touch.is_mobile_active():
+            return 1.0
+        t = max(0.0, min(1.0, (self.ui_anim_t - delay) / max(0.01, duration)))
+        return 1.0 - ((1.0 - t) ** 3)
+
+    def _overlay_ease(self, duration=0.24):
+        if self.touch.is_mobile_active():
+            return 1.0
+        t = max(0.0, min(1.0, self.overlay_anim_t / max(0.01, duration)))
+        return 1.0 - ((1.0 - t) ** 3)
 
     def _screen_to_canvas(self, pos):
         sw, sh = self.screen.get_size()
@@ -107,58 +154,95 @@ class LutuputuGame:
         lvl = copy.deepcopy(levels[self.sp_index])
         self.vfx.clear()
         self.net.close()
-        self.world = CombatWorld(lvl, "singleplayer", self.settings, self.assets, self.audio, self.vfx, local_slot=0, bot_difficulty=self.mp_bot_diff)
-        _, col = PLAYER_COLORS[self.settings.color_idx % len(PLAYER_COLORS)]
-        self.world.add_agent(0, self.settings.nickname, col, lives=DEFAULT_SP_LIVES)
-        self.state = "playing"
+        self.world = CombatWorld(
+            lvl, "singleplayer", self.settings, self.assets, self.audio, self.vfx,
+            local_slot=0, bot_difficulty=self.mp_bot_diff,
+        )
+        c_idx = self.settings.color_idx % len(PLAYER_CHARACTERS)
+        self.world.add_agent(0, self.settings.nickname, PLAYER_CHARACTERS[c_idx]["color"], lives=DEFAULT_SP_LIVES, char_idx=c_idx)
+        self.was_match_over = False
+        self._set_state("playing")
 
     def start_editor_test(self):
         lvl = self.editor.get_playable_copy()
         self.vfx.clear()
-        self.world = CombatWorld(lvl, "editor_test", self.settings, self.assets, self.audio, self.vfx, local_slot=0, bot_difficulty=self.mp_bot_diff)
-        _, col = PLAYER_COLORS[self.settings.color_idx % len(PLAYER_COLORS)]
-        ag = self.world.add_agent(0, self.settings.nickname, col, lives=DEFAULT_SP_LIVES)
+        self.world = CombatWorld(
+            lvl, "editor_test", self.settings, self.assets, self.audio, self.vfx,
+            local_slot=0, bot_difficulty=self.mp_bot_diff,
+        )
+        c_idx = self.settings.color_idx % len(PLAYER_CHARACTERS)
+        ag = self.world.add_agent(0, self.settings.nickname, PLAYER_CHARACTERS[c_idx]["color"], lives=DEFAULT_SP_LIVES, char_idx=c_idx)
         ag.unlock_all_powers()
-        self.state = "playing"
+        self.was_match_over = False
+        self._set_state("playing")
 
     def start_quick_skirmish(self):
         maps = self._all_mp_maps()
         lvl = copy.deepcopy(maps[self.mp_map_index % len(maps)])
         self.vfx.clear()
         self.net.close()
-        self.world = CombatWorld(lvl, "multiplayer", self.settings, self.assets, self.audio, self.vfx, local_slot=0, bot_difficulty=self.mp_bot_diff)
-        _, my_col = PLAYER_COLORS[self.settings.color_idx % len(PLAYER_COLORS)]
-        self.world.add_agent(0, self.settings.nickname, my_col, lives=DEFAULT_MP_LIVES, is_bot=False)
+        self.world = CombatWorld(
+            lvl, "multiplayer", self.settings, self.assets, self.audio, self.vfx,
+            local_slot=0, bot_difficulty=self.mp_bot_diff,
+            game_mode=self.mp_game_mode, match_duration=self.mp_duration, mp_lives=self.mp_lives,
+        )
+        nchar = len(PLAYER_CHARACTERS)
+        my_char = random.randint(0, nchar - 1) if self.mp_random_char else (self.settings.color_idx % nchar)
+        self.world.add_agent(0, self.settings.nickname, PLAYER_CHARACTERS[my_char]["color"], lives=self.mp_lives, is_bot=False, char_idx=my_char)
+        taken = {my_char}
         bot_names = ["VIPER", "COBRA", "FALCON"]
         for b_i in range(max(1, self.mp_bot_count)):
             slot = b_i + 1
-            _, bcol = PLAYER_COLORS[(self.settings.color_idx + slot) % len(PLAYER_COLORS)]
-            self.world.add_agent(slot, bot_names[b_i % 3], bcol, lives=DEFAULT_MP_LIVES, is_bot=True)
-        self.state = "playing"
+            free_c = [c for c in range(nchar) if c not in taken] or [slot % nchar]
+            b_char = random.choice(free_c)
+            taken.add(b_char)
+            self.world.add_agent(
+                slot, bot_names[b_i % 3], PLAYER_CHARACTERS[b_char]["color"],
+                lives=self.mp_lives, is_bot=True, char_idx=b_char,
+            )
+        self.was_match_over = False
+        self._set_state("playing")
 
     def start_networked_match(self, payload):
         maps = self._all_mp_maps()
         m_idx = int(payload.get("map_idx", 0)) % len(maps)
         b_diff = payload.get("bot_diff", self.mp_bot_diff)
+        g_mode = payload.get("game_mode", self.net.game_mode)
+        dur = int(payload.get("remaining_sec", payload.get("duration", self.net.duration)))
+        lvs = int(payload.get("lives", self.net.lives))
+        host_slot = int(payload.get("host_slot", self.net.host_slot))
+
         lvl = copy.deepcopy(maps[m_idx])
         self.vfx.clear()
         my_slot = max(0, self.net.my_slot)
-        self.world = CombatWorld(lvl, "multiplayer", self.settings, self.assets, self.audio, self.vfx, local_slot=my_slot, bot_difficulty=b_diff)
+        am_match_host = (my_slot == host_slot)
+        self.net.host_slot = host_slot
+        self.net.is_host = am_match_host
+
+        self.world = CombatWorld(
+            lvl, "multiplayer", self.settings, self.assets, self.audio, self.vfx,
+            local_slot=my_slot, bot_difficulty=b_diff,
+            game_mode=g_mode, match_duration=dur, mp_lives=lvs,
+        )
+        nchar = len(PLAYER_CHARACTERS)
         for entry in payload.get("roster", []):
             slot = int(entry["slot"])
-            c_idx = int(entry.get("color_idx", slot)) % len(PLAYER_COLORS)
-            _, col = PLAYER_COLORS[c_idx]
+            c_idx = int(entry.get("char_idx", entry.get("color_idx", slot))) % nchar
+            col = PLAYER_CHARACTERS[c_idx]["color"]
             is_bot = bool(entry.get("is_bot", False))
-            is_remote = (slot != my_slot) and not (self.net.is_host and is_bot)
+            sim_locally = (slot == my_slot) or (am_match_host and is_bot)
             self.world.add_agent(
                 slot,
                 entry.get("name", f"AGENT{slot + 1}"),
                 col,
-                lives=DEFAULT_MP_LIVES,
-                is_bot=(self.net.is_host and is_bot),
-                is_remote=is_remote,
+                lives=lvs,
+                is_bot=(am_match_host and is_bot),
+                is_remote=(not sim_locally),
+                char_idx=c_idx,
             )
-        self.state = "playing"
+        self.lobby_return_sent = False
+        self.was_match_over = False
+        self._set_state("playing")
 
     def _draw_menu_backdrop(self, dt):
         self.canvas.fill(PALETTE["bg_dark"])
@@ -192,16 +276,46 @@ class LutuputuGame:
             col = (0, 215, 255) if int(em[0]) % 2 == 0 else (255, 150, 50)
             self.canvas.fill(col, (int(em[0]), int(em[1]), int(em[3]), int(em[3])))
 
-    def _draw_button(self, rect, label, selected=False, accent=None, mx=-1, my=-1, text_size="md"):
-        hovered = rect.collidepoint(mx, my)
+    def _draw_button(self, rect, label, selected=False, accent=None, mx=-1, my=-1, text_size="md", anim_idx=0):
+        mobile = self.touch.is_mobile_active()
+        hovered = (not mobile) and rect.collidepoint(mx, my)
         hi = selected or hovered
         acc = accent or PALETTE["ui_accent"]
-        bg = (26, 44, 68) if hi else PALETTE["ui_panel"]
-        pygame.draw.rect(self.canvas, bg, rect, border_radius=3)
-        pygame.draw.rect(self.canvas, acc if hi else PALETTE["ui_border"], rect, 2 if hi else 1, border_radius=3)
+
+        if mobile:
+            draw_r = rect
+            h_amt = 1.0 if selected else 0.0
+        else:
+            p = self._ui_ease(delay=min(0.18, anim_idx * 0.022), duration=0.25)
+            key = (rect.x, rect.y, rect.w, label[:10])
+            cur_h = self.btn_hover_lerp.get(key, 0.0)
+            target_h = 1.0 if hi else 0.0
+            cur_h += (target_h - cur_h) * min(1.0, self._last_dt * 16.0)
+            self.btn_hover_lerp[key] = cur_h
+            h_amt = cur_h
+            pad_w = int(round(cur_h * 4.0))
+            dy = int(round((1.0 - p) * 11.0))
+            draw_r = pygame.Rect(rect.x - pad_w // 2, rect.y + dy, rect.w + pad_w, rect.h)
+
+        bg = (
+            int(16 + 12 * h_amt),
+            int(20 + 24 * h_amt),
+            int(33 + 36 * h_amt),
+        )
+        pygame.draw.rect(self.canvas, bg, draw_r, border_radius=3)
+        pygame.draw.rect(self.canvas, acc if hi else PALETTE["ui_border"], draw_r, 2 if hi else 1, border_radius=3)
+        if not mobile and h_amt > 0.15 and draw_r.w >= 48:
+            bar_h = max(4, int((draw_r.h - 6) * h_amt))
+            pygame.draw.rect(self.canvas, acc, (draw_r.x + 2, draw_r.centery - bar_h // 2, 2, bar_h))
         txt_col = acc if hi else PALETTE["white"]
-        self.assets.draw_text(self.canvas, label, rect.centerx, rect.centery, txt_col, size=text_size, center=True)
+        self.assets.draw_text(self.canvas, label, draw_r.centerx, draw_r.centery, txt_col, size=text_size, center=True)
         return hovered
+
+    def _draw_top_fullscreen_btn(self, mx, my, x=INTERNAL_W - 48, y=5, label="FULL"):
+        r = self.touch.draw_fullscreen_badge(self.canvas, self.assets, x, y, 42, 17, mx=mx, my=my, label=label)
+        if not IS_WEB:
+            self.ui_buttons.append((r, "toggle_fullscreen"))
+        return r
 
     def _collect_local_input(self, mx, my):
         keys = pygame.key.get_pressed()
@@ -215,14 +329,14 @@ class LutuputuGame:
         down = keys[kb["down"]] or (pygame.K_DOWN not in bound_vals and keys[pygame.K_DOWN])
 
         aim_ang = 0.0
-        use_mouse = self.settings.mouse_aim and (self.mouse_world_moved_timer > 0 or mbtns[0])
+        use_mouse = (not self.touch.is_mobile_active()) and self.settings.mouse_aim and (self.mouse_world_moved_timer > 0 or mbtns[0])
         if use_mouse and self.world and self.world.local_agent:
             la = self.world.local_agent
             wx = mx + self.world.cam_x
             wy = my + self.world.cam_y
             aim_ang = math.atan2(wy - la.cy, wx - la.cx)
 
-        return {
+        inp = {
             "left": left,
             "right": right,
             "up": up,
@@ -232,16 +346,39 @@ class LutuputuGame:
             "crawl_released": "crawl" in self.just_released_actions,
             "jump_pressed": "jump" in self.just_pressed_actions,
             "jump_released": "jump" in self.just_released_actions,
-            "jetpack": keys[kb["jetpack"]] or (self.settings.mouse_aim and mbtns[2]),
+            "jetpack": keys[kb["jetpack"]] or ((not self.touch.is_mobile_active()) and self.settings.mouse_aim and mbtns[2]),
             "door_pressed": "door" in self.just_pressed_actions,
             "shield_pressed": "shield" in self.just_pressed_actions,
             "use_power": "power" in self.just_pressed_actions,
             "cycle_power": "cycle_power" in self.just_pressed_actions,
             "next_gun": "next_gun" in self.just_pressed_actions,
-            "shoot": keys[kb["shoot"]] or (self.settings.mouse_aim and mbtns[0]),
+            "shoot": keys[kb["shoot"]] or ((not self.touch.is_mobile_active()) and self.settings.mouse_aim and mbtns[0]),
             "mouse_aim_active": use_mouse,
             "aim_angle": aim_ang,
         }
+
+        # Merge Mini Militia Twin-Stick Mobile Touch Controls!
+        t_inp = self.touch.update_gameplay(mx, my, mbtns[0], self.world)
+        if t_inp["active"]:
+            inp["left"] = inp["left"] or t_inp["left"]
+            inp["right"] = inp["right"] or t_inp["right"]
+            inp["up"] = inp["up"] or t_inp["up"]
+            inp["down"] = inp["down"] or t_inp["down"]
+            inp["jump_pressed"] = inp["jump_pressed"] or t_inp["jump_pressed"]
+            inp["jump_released"] = inp["jump_released"] or t_inp["jump_released"]
+            inp["jetpack"] = inp["jetpack"] or t_inp["jetpack"]
+            inp["shoot"] = inp["shoot"] or t_inp["shoot"]
+            inp["crawl_pressed"] = inp["crawl_pressed"] or t_inp["crawl_pressed"]
+            inp["shield_pressed"] = inp["shield_pressed"] or t_inp["shield_pressed"]
+            inp["door_pressed"] = inp["door_pressed"] or t_inp["door_pressed"]
+            inp["use_power"] = inp["use_power"] or t_inp["use_power"]
+            inp["cycle_power"] = inp["cycle_power"] or t_inp["cycle_power"]
+            inp["next_gun"] = inp["next_gun"] or t_inp["next_gun"]
+            if t_inp["aim_active"]:
+                inp["mouse_aim_active"] = True
+                inp["aim_angle"] = t_inp["aim_angle"]
+
+        return inp
 
     def handle_events(self, mx, my):
         self.just_pressed_actions.clear()
@@ -256,10 +393,17 @@ class LutuputuGame:
                 self.running = False
                 return
 
-            if ev.type in (pygame.KEYDOWN, pygame.MOUSEBUTTONDOWN):
+            if ev.type in (pygame.FINGERDOWN, pygame.FINGERMOTION, pygame.FINGERUP):
+                self.touch.feed_pygame_finger_event(ev)
+
+            if ev.type in (pygame.KEYDOWN, pygame.MOUSEBUTTONDOWN, pygame.FINGERDOWN):
                 if not self.music_started:
                     self.music_started = True
                 self.audio.start_music()
+
+            if ev.type == pygame.KEYDOWN and ev.key == pygame.K_F11:
+                self.touch.toggle_fullscreen_desktop()
+                continue
 
             if ev.type == pygame.MOUSEMOTION:
                 cm = self._screen_to_canvas(ev.pos)
@@ -267,12 +411,18 @@ class LutuputuGame:
                     self.last_mouse_pos = cm
                     self.mouse_world_moved_timer = 2.5
 
+            if self.state == "touch_editor":
+                res = self.touch_editor.handle_event(ev, self._screen_to_canvas)
+                if res == "done":
+                    self._set_state("options")
+                continue
+
             if self.state == "editor":
                 res = self.editor.handle_event(ev, mx, my)
                 if res == "test":
                     self.start_editor_test()
                 elif res == "menu":
-                    self.state = "start_menu"
+                    self._set_state("start_menu")
                     self.menu_cursor = 2
                 continue
 
@@ -299,15 +449,15 @@ class LutuputuGame:
 
             if self.state == "mp_join" and ev.type == pygame.KEYDOWN:
                 if ev.key == pygame.K_ESCAPE:
-                    self.state = "mp_menu"
+                    self._set_state("mp_menu")
                 elif ev.key == pygame.K_BACKSPACE:
                     self.join_code_input = self.join_code_input[:-1]
                     self.audio.play("menu_move")
                 elif ev.key == pygame.K_RETURN and len(self.join_code_input) >= 4:
                     if not self.settings.nickname:
                         self.settings.nickname = "AGENT"
-                    self.net.join_room(self.join_code_input, self.settings.nickname, self.settings.color_idx)
-                    self.state = "mp_lobby"
+                    self.net.join_room(self.join_code_input, self.settings.nickname, self.settings.color_idx, prefer_random=self.mp_random_char)
+                    self._set_state("mp_lobby")
                     self.audio.play("menu_select")
                 else:
                     ch = ev.unicode.upper()
@@ -325,9 +475,9 @@ class LutuputuGame:
                 if ev.type == pygame.KEYDOWN:
                     if ev.key == pygame.K_ESCAPE:
                         if self.world and self.world.mode == "editor_test":
-                            self.state = "editor"
+                            self._set_state("editor")
                         else:
-                            self.state = "paused"
+                            self._set_state("paused")
                             self.menu_cursor = 0
                         continue
                     for act in rev_kb.get(ev.key, []):
@@ -344,8 +494,10 @@ class LutuputuGame:
                         self.just_released_actions.add(act)
                 elif ev.type == pygame.MOUSEWHEEL and self.world and self.world.local_agent:
                     self.world.local_agent.cycle_weapon(1 if ev.y > 0 else -1)
-                elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1 and self.world and self.world.match_over:
-                    self._handle_ui_click(mx, my)
+                elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
+                    cmx, cmy = self._screen_to_canvas(ev.pos)
+                    if self.world and self.world.match_over and self.ui_click_guard <= 0:
+                        self._handle_ui_click(cmx, cmy)
                 continue
 
             if ev.type == pygame.KEYDOWN:
@@ -364,8 +516,9 @@ class LutuputuGame:
                 elif ev.key in (pygame.K_RETURN, pygame.K_SPACE) and self.ui_buttons:
                     idx = self.menu_cursor % len(self.ui_buttons)
                     self._trigger_action(self.ui_buttons[idx][1])
-            elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
-                self._handle_ui_click(mx, my)
+            elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1 and self.ui_click_guard <= 0:
+                cmx, cmy = self._screen_to_canvas(ev.pos)
+                self._handle_ui_click(cmx, cmy)
 
     def _handle_ui_click(self, mx, my):
         buttons = self.options_buttons if self.state == "options" else self.ui_buttons
@@ -377,46 +530,53 @@ class LutuputuGame:
     def _go_back(self):
         self.audio.play("menu_move")
         if self.state == "start_menu":
-            self.state = "main_menu"
+            self._set_state("main_menu")
             self.menu_cursor = 0
+        elif self.state == "touch_editor":
+            self.settings.save()
+            self._set_state("options")
         elif self.state == "options":
             self.settings.save()
-            self.state = self.prev_state_for_options
+            self._set_state(self.prev_state_for_options)
             self.menu_cursor = 0
         elif self.state in ("sp_select", "mp_menu"):
-            self.state = "start_menu"
+            self._set_state("start_menu")
             self.menu_cursor = 0
         elif self.state in ("mp_join", "mp_lobby"):
-            self.net.close()
-            self.state = "mp_menu"
+            self.net.leave_room()
+            self._set_state("mp_menu")
             self.menu_cursor = 0
         elif self.state == "paused":
-            self.state = "playing"
+            self._set_state("playing")
 
     def _trigger_action(self, action):
         self.audio.play("menu_select")
-        if action == "goto_start":
-            self.state = "start_menu"
+        if action == "toggle_fullscreen":
+            self.touch.toggle_fullscreen_desktop()
+        elif action == "goto_start":
+            self._set_state("start_menu")
             self.menu_cursor = 0
         elif action == "goto_options":
             self.prev_state_for_options = self.state
-            self.state = "options"
+            self._set_state("options")
             self.awaiting_rebind_key = None
+        elif action == "goto_touch_editor":
+            self._set_state("touch_editor")
         elif action == "exit_game":
             if IS_WEB:
                 self.exit_banner_timer = 3.0
             else:
                 self.running = False
         elif action == "goto_sp":
-            self.state = "sp_select"
+            self._set_state("sp_select")
             self.menu_cursor = 0
             self.sp_scroll = 0
         elif action == "goto_mp":
-            self.state = "mp_menu"
+            self._set_state("mp_menu")
             self.menu_cursor = 0
             self.editing_nick = False
         elif action == "goto_editor":
-            self.state = "editor"
+            self._set_state("editor")
         elif action == "back":
             self._go_back()
         elif action == "sp_prev":
@@ -427,29 +587,111 @@ class LutuputuGame:
             idx = int(action.split("_")[-1])
             self.start_singleplayer(idx)
         elif action == "edit_nick":
-            self.editing_nick = not self.editing_nick
+            if IS_WEB and self.touch.is_mobile_active():
+                try:
+                    import platform
+                    entered = platform.window.prompt("Enter Agent Username (max 9 chars):", self.settings.nickname)
+                    if entered:
+                        clean = "".join(c for c in str(entered).upper() if c.isalnum())[:9]
+                        if clean:
+                            self.settings.nickname = clean
+                            self.settings.save()
+                except Exception:
+                    self.editing_nick = not self.editing_nick
+            else:
+                self.editing_nick = not self.editing_nick
         elif action == "cycle_color":
-            self.settings.color_idx = (self.settings.color_idx + 1) % len(PLAYER_COLORS)
+            if self.mp_random_char:
+                self.mp_random_char = False
+                self.settings.color_idx = 0
+            else:
+                if self.settings.color_idx + 1 >= len(PLAYER_CHARACTERS):
+                    self.mp_random_char = True
+                else:
+                    self.settings.color_idx = (self.settings.color_idx + 1) % len(PLAYER_CHARACTERS)
             self.settings.save()
+        elif action == "lobby_char_prev":
+            ch = self.net.select_character(self.net.my_char_idx - 1, direction=-1)
+            self.settings.color_idx = ch
+            self.mp_random_char = False
+            self.settings.save()
+        elif action == "lobby_char_next":
+            ch = self.net.select_character(self.net.my_char_idx + 1, direction=1)
+            self.settings.color_idx = ch
+            self.mp_random_char = False
+            self.settings.save()
+        elif action == "lobby_char_rnd":
+            ch = self.net.select_character(-1, direction=1)
+            self.settings.color_idx = ch
+            self.mp_random_char = True
+        elif action.startswith("give_host_"):
+            target_s = int(action.split("_")[-1])
+            self.audio.play("host_crown")
+            self.net.give_host(target_s)
+        elif action == "lobby_mode":
+            if self.net.is_host:
+                ids = [m["id"] for m in MP_GAME_MODES]
+                cur_i = ids.index(self.net.game_mode) if self.net.game_mode in ids else 0
+                nxt_mode = ids[(cur_i + 1) % len(ids)]
+                self.mp_game_mode = nxt_mode
+                self.net.update_room_config(game_mode=nxt_mode)
+        elif action == "lobby_time":
+            if self.net.is_host:
+                cur_d = self.net.duration
+                nxt_d = MP_DURATION_OPTIONS[0]
+                for i, d_opt in enumerate(MP_DURATION_OPTIONS):
+                    if d_opt == cur_d:
+                        nxt_d = MP_DURATION_OPTIONS[(i + 1) % len(MP_DURATION_OPTIONS)]
+                        break
+                self.mp_duration = nxt_d
+                self.net.update_room_config(duration=nxt_d)
+        elif action == "lobby_lives":
+            if self.net.is_host and self.net.game_mode != "brawl":
+                cur_l = self.net.lives
+                nxt_l = MP_LIVES_OPTIONS[0]
+                for i, l_opt in enumerate(MP_LIVES_OPTIONS):
+                    if l_opt == cur_l:
+                        nxt_l = MP_LIVES_OPTIONS[(i + 1) % len(MP_LIVES_OPTIONS)]
+                        break
+                self.mp_lives = nxt_l
+                self.net.update_room_config(lives=nxt_l)
         elif action == "toggle_bot_diff":
-            self.mp_bot_diff = "normal" if self.mp_bot_diff == "easy" else "easy"
-            if self.net.active and self.net.is_host:
-                self.net.update_room_config(bot_diff=self.mp_bot_diff)
+            if self.state == "mp_lobby":
+                if self.net.is_host:
+                    nxt_bd = "normal" if self.net.bot_diff == "easy" else "easy"
+                    self.mp_bot_diff = nxt_bd
+                    self.net.update_room_config(bot_diff=nxt_bd)
+            else:
+                self.mp_bot_diff = "normal" if self.mp_bot_diff == "easy" else "easy"
         elif action == "mp_create":
             if not self.settings.nickname:
                 self.settings.nickname = "AGENT"
-            self.net.create_room(self.settings.nickname, self.settings.color_idx, self.mp_map_index, self.mp_bot_count, self.mp_bot_diff)
-            self.state = "mp_lobby"
+            self.net.create_room(
+                self.settings.nickname,
+                char_idx=self.settings.color_idx,
+                map_idx=self.mp_map_index,
+                bot_count=self.mp_bot_count,
+                bot_diff=self.mp_bot_diff,
+                game_mode=self.mp_game_mode,
+                duration=self.mp_duration,
+                lives=self.mp_lives,
+                prefer_random=self.mp_random_char,
+            )
+            self._set_state("mp_lobby")
             self.menu_cursor = 0
         elif action == "mp_goto_join":
             self.join_code_input = ""
-            self.state = "mp_join"
+            self._set_state("mp_join")
             self.menu_cursor = 0
         elif action == "mp_skirmish":
             self.start_quick_skirmish()
         elif action == "skirmish_map":
             maps = self._all_mp_maps()
             self.mp_map_index = (self.mp_map_index + 1) % len(maps)
+        elif action == "skirmish_mode":
+            ids = [m["id"] for m in MP_GAME_MODES]
+            cur_i = ids.index(self.mp_game_mode) if self.mp_game_mode in ids else 0
+            self.mp_game_mode = ids[(cur_i + 1) % len(ids)]
         elif action.startswith("vote_map_"):
             v_idx = int(action.split("_")[-1])
             self.mp_map_index = v_idx
@@ -463,6 +705,7 @@ class LutuputuGame:
                 try:
                     import platform
                     platform.window.navigator.clipboard.writeText(self.net.room_code)
+                    self.net.set_toast(f"COPIED CODE {self.net.room_code}!")
                 except Exception:
                     pass
         elif action == "lobby_launch":
@@ -471,8 +714,8 @@ class LutuputuGame:
                 if payload:
                     self.start_networked_match(payload)
         elif action == "back_to_lobby":
-            self.net.return_to_lobby()
-            self.state = "mp_lobby"
+            self.net.return_to_lobby(broadcast_all=self.net.is_host)
+            self._set_state("mp_lobby")
         elif action.startswith("pad_"):
             ch = action.split("_")[1]
             if ch == "DEL":
@@ -481,8 +724,13 @@ class LutuputuGame:
                 if len(self.join_code_input) >= 4:
                     if not self.settings.nickname:
                         self.settings.nickname = "AGENT"
-                    self.net.join_room(self.join_code_input, self.settings.nickname, self.settings.color_idx)
-                    self.state = "mp_lobby"
+                    self.net.join_room(
+                        self.join_code_input,
+                        self.settings.nickname,
+                        char_idx=self.settings.color_idx,
+                        prefer_random=self.mp_random_char,
+                    )
+                    self._set_state("mp_lobby")
             elif len(self.join_code_input) < 6:
                 self.join_code_input += ch
         elif action.startswith("rebind_"):
@@ -508,35 +756,44 @@ class LutuputuGame:
         elif action == "opt_particles":
             self.settings.particles_high = not self.settings.particles_high
             self.settings.save()
+        elif action == "opt_touch":
+            order = ["auto", "on", "off"]
+            cur = order.index(self.settings.touch_mode) if self.settings.touch_mode in order else 0
+            self.settings.touch_mode = order[(cur + 1) % len(order)]
+            self.settings.save()
         elif action == "opt_reset":
             self.settings.reset_defaults()
             self.audio.update_volumes()
         elif action == "resume":
-            self.state = "playing"
+            self._set_state("playing")
         elif action == "restart":
             if self.world:
                 if self.world.mode == "singleplayer":
                     self.start_singleplayer(self.sp_index)
                 elif self.world.mode == "editor_test":
                     self.start_editor_test()
-                elif self.net.active and self.net.is_host:
-                    payload = self.net.host_launch_match()
-                    if payload:
-                        self.start_networked_match(payload)
+                elif self.net.active:
+                    self.net.return_to_lobby(broadcast_all=self.net.is_host)
+                    self._set_state("mp_lobby")
                 else:
                     self.start_quick_skirmish()
         elif action == "next_mission":
             self.start_singleplayer(self.sp_index + 1)
         elif action == "quit_to_menu":
             if self.world and self.world.mode == "editor_test":
-                self.state = "editor"
+                self._set_state("editor")
             else:
-                self.net.close()
-                self.state = "main_menu"
+                self.net.leave_room()
+                self._set_state("main_menu")
                 self.menu_cursor = 0
 
     def update(self, dt, mx, my):
+        self._last_dt = dt
         self.bg_time += dt
+        self.ui_anim_t = min(2.0, self.ui_anim_t + dt)
+        self.overlay_anim_t = min(2.0, self.overlay_anim_t + dt)
+        if self.ui_click_guard > 0:
+            self.ui_click_guard = max(0.0, self.ui_click_guard - dt)
         self.audio.update(dt)
         if self.exit_banner_timer > 0:
             self.exit_banner_timer = max(0.0, self.exit_banner_timer - dt)
@@ -545,7 +802,7 @@ class LutuputuGame:
 
         if self.state == "mp_lobby":
             self.net.update_lobby(dt)
-            if not self.net.is_host and self.net.match_started and self.net.start_payload:
+            if self.net.match_started and self.net.start_payload:
                 payload = self.net.start_payload
                 self.net.match_started = False
                 self.start_networked_match(payload)
@@ -555,6 +812,11 @@ class LutuputuGame:
             self.world.fps_display = int(round(self.fps_ema))
             self.world.ping_display = self.net.ping_ms if self.net.active else 0
             inp = self._collect_local_input(mx, my)
+            if self.touch.pause_requested:
+                self._set_state("paused")
+                self.menu_cursor = 0
+                return
+
             if dt > 0.021:
                 half = dt * 0.5
                 self.world.update(half, inp)
@@ -565,11 +827,27 @@ class LutuputuGame:
                 self.world.update(half, inp2)
             else:
                 self.world.update(dt, inp)
+
+            if self.world.match_over and not self.was_match_over:
+                self.was_match_over = True
+                self.overlay_anim_t = 0.0
+
             if self.world.mode == "multiplayer" and self.net.active:
                 self.net.sync_world(dt, self.world)
+                # Synchronized return to Room Lobby when match finishes!
+                if self.net.force_return_lobby:
+                    self.net.return_to_lobby(broadcast_all=False)
+                    self._set_state("mp_lobby")
+                    return
+                if self.world.match_over and self.world.post_match_timer <= 0 and not self.lobby_return_sent:
+                    self.lobby_return_sent = True
+                    self.net.return_to_lobby(broadcast_all=self.net.is_host)
+                    self._set_state("mp_lobby")
+                    return
 
     def draw(self, mx, my):
         self.assets.begin_text_frame()
+        self.touch.begin_frame()
 
         if self.state == "main_menu":
             self._draw_main_menu(mx, my)
@@ -577,6 +855,8 @@ class LutuputuGame:
             self._draw_start_submenu(mx, my)
         elif self.state == "options":
             self._draw_options_menu(mx, my)
+        elif self.state == "touch_editor":
+            self.touch_editor.draw(self.canvas, mx, my)
         elif self.state == "sp_select":
             self._draw_sp_select(mx, my)
         elif self.state == "mp_menu":
@@ -589,10 +869,14 @@ class LutuputuGame:
             self.editor.draw(self.canvas, mx, my)
         elif self.state in ("playing", "paused") and self.world:
             self.world.draw(self.canvas)
+            if self.state == "playing" and not self.world.match_over:
+                self.touch.draw_gameplay_hud(self.canvas, self.assets, self.world)
             if self.world.match_over:
                 self._draw_match_over_overlay(mx, my)
             elif self.state == "paused":
                 self._draw_pause_overlay(mx, my)
+
+        self.touch.flush_fs_rects()
 
         # 1. Scale crisp 480x270 pixel world onto 960x540 window
         ox, oy = self.vfx.get_shake_offset() if self.state == "playing" else (0, 0)
@@ -609,35 +893,39 @@ class LutuputuGame:
         # 2. Flush razor-sharp 960x540 outlined pixel text layer on top!
         self.assets.flush_text_layer(self.screen, ox * 2, oy * 2)
 
-        # 3. Draw high-visibility Neon Tactical Mouse Pointer!
-        in_live_combat = (self.state == "playing" and self.world is not None and not self.world.match_over)
-        recoil = self.world.local_agent.gun_kick if (in_live_combat and self.world.local_agent) else 0.0
-        self.assets.draw_custom_cursor(self.screen, in_gameplay=in_live_combat, recoil=recoil)
+        # 3. Draw high-visibility Neon Tactical Mouse Pointer (Desktop only — hidden on touch phones!)
+        if not self.touch.is_mobile_active():
+            in_live_combat = (self.state == "playing" and self.world is not None and not self.world.match_over)
+            recoil = self.world.local_agent.gun_kick if (in_live_combat and self.world.local_agent) else 0.0
+            self.assets.draw_custom_cursor(self.screen, in_gameplay=in_live_combat, recoil=recoil)
 
         pygame.display.flip()
 
     def _draw_title_header(self):
+        p = self._ui_ease(0.0, 0.24)
+        hy = int(round(-12 * (1.0 - p)))
         pulse = int((math.sin(self.bg_time * 4.0) * 0.5 + 0.5) * 35)
         title_col = (min(255, 220 + pulse), 240, 255)
-        self.assets.draw_text(self.canvas, GAME_TITLE, INTERNAL_W // 2, 28, title_col, size="xl", center=True)
-        self.assets.draw_text(self.canvas, GAME_SUBTITLE, INTERNAL_W // 2, 50, PALETTE["ui_gold"], size="sm", center=True)
+        self.assets.draw_text(self.canvas, GAME_TITLE, INTERNAL_W // 2, 28 + hy, title_col, size="xl", center=True)
+        self.assets.draw_text(self.canvas, GAME_SUBTITLE, INTERNAL_W // 2, 50 + hy, PALETTE["ui_gold"], size="sm", center=True)
 
-        # Animated Spy Agent + CC0 Mini-Person preview!
-        pack = self.assets.get_agent_frames(PLAYER_COLORS[self.settings.color_idx][1])
+        pack = self.assets.get_agent_frames(self.settings.color_idx)
         run_list = pack["r"]["run"]
         spr = run_list[int(self.bg_time * 10) % len(run_list)]
-        self.canvas.blit(spr, (INTERNAL_W // 2 - 148, 19))
-        self.canvas.blit(self.assets.guns["rpg"], (INTERNAL_W // 2 - 142, 27))
-        self.canvas.blit(self.assets.shields["ok"], (INTERNAL_W // 2 + 136, 19))
+        self.canvas.blit(spr, (INTERNAL_W // 2 - 148, 19 + hy))
+        self.canvas.blit(self.assets.guns["rpg"], (INTERNAL_W // 2 - 142, 27 + hy))
+        self.canvas.blit(self.assets.shields["ok"], (INTERNAL_W // 2 + 136, 19 + hy))
 
     def _draw_credits_footer(self):
-        pygame.draw.rect(self.canvas, (12, 16, 28), (INTERNAL_W // 2 - 150, 246, 300, 18), border_radius=3)
-        pygame.draw.rect(self.canvas, PALETTE["ui_border"], (INTERNAL_W // 2 - 150, 246, 300, 18), 1, border_radius=3)
+        p = self._ui_ease(0.06, 0.26)
+        fy = int(round(10 * (1.0 - p)))
+        pygame.draw.rect(self.canvas, (12, 16, 28), (INTERNAL_W // 2 - 150, 246 + fy, 300, 18), border_radius=3)
+        pygame.draw.rect(self.canvas, PALETTE["ui_border"], (INTERNAL_W // 2 - 150, 246 + fy, 300, 18), 1, border_radius=3)
         self.assets.draw_text(
             self.canvas,
             CREDITS_TEXT,
             INTERNAL_W // 2,
-            255,
+            255 + fy,
             PALETTE["ui_gold"],
             size="sm",
             center=True,
@@ -654,12 +942,14 @@ class LutuputuGame:
         ]
         for idx, (lbl, act, col) in enumerate(items):
             r = pygame.Rect(INTERNAL_W // 2 - 90, 82 + idx * 36, 180, 28)
-            self._draw_button(r, lbl, selected=(self.menu_cursor == idx), accent=col, mx=mx, my=my)
+            self._draw_button(r, lbl, selected=(self.menu_cursor == idx), accent=col, mx=mx, my=my, anim_idx=idx)
             self.ui_buttons.append((r, act))
+
+        self._draw_top_fullscreen_btn(mx, my)
 
         self.assets.draw_text(
             self.canvas,
-            "JUNGLE * SEA * CITY | 9 GUNS | RIOT SHIELD | JETPACK | 10 POWERS | MI3 DOORS",
+            "JUNGLE * SEA * CITY | 8 HEROES | JETPACK | 9 GUNS | 10 POWERS | PC & PHONE",
             INTERNAL_W // 2,
             234,
             PALETTE["muted"],
@@ -691,13 +981,14 @@ class LutuputuGame:
         ]
         for idx, (lbl, act, col) in enumerate(items):
             r = pygame.Rect(INTERNAL_W // 2 - 95, 76 + idx * 34, 190, 26)
-            self._draw_button(r, lbl, selected=(self.menu_cursor == idx), accent=col, mx=mx, my=my)
+            self._draw_button(r, lbl, selected=(self.menu_cursor == idx), accent=col, mx=mx, my=my, anim_idx=idx)
             self.ui_buttons.append((r, act))
+        self._draw_top_fullscreen_btn(mx, my)
         self._draw_credits_footer()
 
     def _draw_sp_select(self, mx, my):
         self._draw_menu_backdrop(1.0 / 60.0)
-        self.assets.draw_text(self.canvas, "SINGLEPLAYER - JUNGLE, SEA & MI3 CAMPAIGN", INTERNAL_W // 2, 16, PALETTE["ui_green"], size="md", center=True)
+        self.assets.draw_text(self.canvas, "SINGLEPLAYER - JUNGLE, SEA & MI3 CAMPAIGN", INTERNAL_W // 2, 14, PALETTE["ui_green"], size="md", center=True)
         levels = self._all_sp_levels()
         self.ui_buttons = []
 
@@ -707,7 +998,10 @@ class LutuputuGame:
         for row_i, lvl in enumerate(visible):
             real_idx = start_i + row_i
             r = pygame.Rect(34, 34 + row_i * 33, INTERNAL_W - 68, 27)
-            hovered = self._draw_button(r, f"{lvl['name']} ({len(lvl['rooms'])} ROOMS)", selected=(self.menu_cursor == row_i), accent=PALETTE["ui_green"], mx=mx, my=my)
+            hovered = self._draw_button(
+                r, f"{lvl['name']} ({len(lvl['rooms'])} ROOMS)",
+                selected=(self.menu_cursor == row_i), accent=PALETTE["ui_green"], mx=mx, my=my, anim_idx=row_i,
+            )
             if hovered:
                 self.menu_cursor = row_i
             self.ui_buttons.append((r, f"play_sp_{real_idx}"))
@@ -717,57 +1011,70 @@ class LutuputuGame:
 
         if len(levels) > vis_count:
             r_up = pygame.Rect(68, 232, 86, 24)
-            self._draw_button(r_up, "<< PREV", accent=PALETTE["ui_accent"], mx=mx, my=my, text_size="sm")
+            self._draw_button(r_up, "<< PREV", accent=PALETTE["ui_accent"], mx=mx, my=my, text_size="sm", anim_idx=5)
             self.ui_buttons.append((r_up, "sp_prev"))
             r_dn = pygame.Rect(326, 232, 86, 24)
-            self._draw_button(r_dn, "NEXT >>", accent=PALETTE["ui_accent"], mx=mx, my=my, text_size="sm")
+            self._draw_button(r_dn, "NEXT >>", accent=PALETTE["ui_accent"], mx=mx, my=my, text_size="sm", anim_idx=5)
             self.ui_buttons.append((r_dn, "sp_next"))
 
         r_back = pygame.Rect(INTERNAL_W // 2 - 58, 232, 116, 24)
-        self._draw_button(r_back, "BACK", accent=PALETTE["muted"], mx=mx, my=my)
+        self._draw_button(r_back, "BACK", accent=PALETTE["muted"], mx=mx, my=my, anim_idx=6)
         self.ui_buttons.append((r_back, "back"))
+        self._draw_top_fullscreen_btn(mx, my)
 
     def _draw_mp_menu(self, mx, my):
         self._draw_menu_backdrop(1.0 / 60.0)
-        self.assets.draw_text(self.canvas, "MULTIPLAYER - MINI MILITIA ROOMS, VOTING & SCORING", INTERNAL_W // 2, 16, PALETTE["ui_accent"], size="md", center=True)
-        self.assets.draw_text(self.canvas, "CROSS-IP GLOBAL ROOM CODES | 5 LIVES | JUNGLE, SEA & CITY ARENAS", INTERNAL_W // 2, 31, PALETTE["ui_gold"], size="sm", center=True)
+        self.assets.draw_text(self.canvas, "MULTIPLAYER - MINI MILITIA ROOMS & MODES", INTERNAL_W // 2, 14, PALETTE["ui_accent"], size="md", center=True)
+        self.assets.draw_text(self.canvas, "8 UNIQUE HEROES | FLYING BOTS | CUSTOM MODES & TIMERS", INTERNAL_W // 2, 28, PALETTE["ui_gold"], size="sm", center=True)
 
         self.ui_buttons = []
-        r_nick = pygame.Rect(24, 46, 150, 24)
+        r_nick = pygame.Rect(18, 42, 146, 24)
         nick_lbl = f"USER: {self.settings.nickname}_" if self.editing_nick else f"USER: {self.settings.nickname}"
-        self._draw_button(r_nick, nick_lbl, selected=self.editing_nick, accent=PALETTE["ui_gold"], mx=mx, my=my, text_size="sm")
+        self._draw_button(r_nick, nick_lbl, selected=self.editing_nick, accent=PALETTE["ui_gold"], mx=mx, my=my, text_size="sm", anim_idx=0)
         self.ui_buttons.append((r_nick, "edit_nick"))
 
-        cname, ccol = PLAYER_COLORS[self.settings.color_idx % len(PLAYER_COLORS)]
-        r_col = pygame.Rect(180, 46, 146, 24)
-        self._draw_button(r_col, f"SUIT: {cname.split()[1]}", accent=ccol, mx=mx, my=my, text_size="sm")
+        if self.mp_random_char:
+            char_lbl = "HERO: RANDOM"
+            ccol = PALETTE["ui_purple"]
+        else:
+            cspec = PLAYER_CHARACTERS[self.settings.color_idx % len(PLAYER_CHARACTERS)]
+            char_lbl = f"HERO: {cspec['name']}"
+            ccol = cspec["color"]
+        r_col = pygame.Rect(170, 42, 154, 24)
+        self._draw_button(r_col, char_lbl, accent=ccol, mx=mx, my=my, text_size="sm", anim_idx=0)
         self.ui_buttons.append((r_col, "cycle_color"))
 
-        r_diff = pygame.Rect(332, 46, 124, 24)
-        self._draw_button(r_diff, f"BOTS: {self.mp_bot_diff.upper()}", accent=PALETTE["ui_green"] if self.mp_bot_diff == "easy" else PALETTE["ui_red"], mx=mx, my=my, text_size="sm")
+        r_diff = pygame.Rect(330, 42, 132, 24)
+        self._draw_button(
+            r_diff, f"BOTS: {self.mp_bot_diff.upper()}",
+            accent=PALETTE["ui_green"] if self.mp_bot_diff == "easy" else PALETTE["ui_red"],
+            mx=mx, my=my, text_size="sm", anim_idx=0,
+        )
         self.ui_buttons.append((r_diff, "toggle_bot_diff"))
 
         maps = self._all_mp_maps()
         cur_m = maps[self.mp_map_index % len(maps)]["name"].split("(")[0].strip()
+        mode_nm = MP_MODE_BY_ID.get(self.mp_game_mode, MP_GAME_MODES[0])["name"]
 
         actions = [
             ("CREATE ROOM (GLOBAL CODE)", "mp_create", PALETTE["ui_green"]),
             ("JOIN ROOM (ENTER CODE)", "mp_goto_join", PALETTE["ui_accent"]),
-            (f"SOLO ARENA: {cur_m[:15]}", "mp_skirmish", PALETTE["ui_purple"]),
-            ("CHANGE SOLO MAP", "skirmish_map", PALETTE["ui_gold"]),
+            (f"SOLO ARENA: {cur_m[:14]}", "mp_skirmish", PALETTE["ui_purple"]),
+            (f"SOLO MAP / MODE ({mode_nm[:8]})", "skirmish_map", PALETTE["ui_gold"]),
             ("BACK", "back", PALETTE["muted"]),
         ]
         for idx, (lbl, act, col) in enumerate(actions):
-            r = pygame.Rect(INTERNAL_W // 2 - 128, 80 + idx * 35, 256, 27)
-            self._draw_button(r, lbl, selected=(self.menu_cursor == idx + 3), accent=col, mx=mx, my=my)
+            r = pygame.Rect(INTERNAL_W // 2 - 134, 76 + idx * 35, 268, 27)
+            self._draw_button(r, lbl, selected=(self.menu_cursor == idx + 3), accent=col, mx=mx, my=my, anim_idx=idx + 1)
             self.ui_buttons.append((r, act))
+        self._draw_top_fullscreen_btn(mx, my)
 
     def _draw_mp_join(self, mx, my):
         self._draw_menu_backdrop(1.0 / 60.0)
-        self.assets.draw_text(self.canvas, "JOIN MULTIPLAYER ROOM", INTERNAL_W // 2, 18, PALETTE["ui_accent"], size="lg", center=True)
-        self.assets.draw_text(self.canvas, f"JOINING AS '{self.settings.nickname}' - TYPE 5-CHAR CODE OR CLICK:", INTERNAL_W // 2, 38, PALETTE["ui_gold"], size="sm", center=True)
+        self.assets.draw_text(self.canvas, "JOIN MULTIPLAYER ROOM", INTERNAL_W // 2, 16, PALETTE["ui_accent"], size="lg", center=True)
+        self.assets.draw_text(self.canvas, f"JOINING AS '{self.settings.nickname}' - TAP 5-CHAR ROOM CODE:", INTERNAL_W // 2, 36, PALETTE["ui_gold"], size="sm", center=True)
 
-        box = pygame.Rect(INTERNAL_W // 2 - 90, 50, 180, 32)
+        box = pygame.Rect(INTERNAL_W // 2 - 90, 48, 180, 32)
         pygame.draw.rect(self.canvas, (10, 14, 24), box, border_radius=4)
         pygame.draw.rect(self.canvas, PALETTE["ui_accent"], box, 2, border_radius=4)
         shown = self.join_code_input + ("_" if int(self.bg_time * 3) % 2 == 0 and len(self.join_code_input) < 6 else "")
@@ -779,76 +1086,138 @@ class LutuputuGame:
         start_x = INTERNAL_W // 2 - (cols * 30) // 2
         for i, ch in enumerate(chars):
             rx = start_x + (i % cols) * 30
-            ry = 92 + (i // cols) * 26
+            ry = 90 + (i // cols) * 26
             r = pygame.Rect(rx, ry, 26, 22)
-            self._draw_button(r, ch, accent=PALETTE["ui_accent"], mx=mx, my=my)
+            self._draw_button(r, ch, accent=PALETTE["ui_accent"], mx=mx, my=my, anim_idx=i // 8)
             self.ui_buttons.append((r, f"pad_{ch}"))
 
         r_del = pygame.Rect(82, 210, 92, 28)
-        self._draw_button(r_del, "CLEAR/DEL", accent=PALETTE["ui_red"], mx=mx, my=my)
+        self._draw_button(r_del, "CLEAR/DEL", accent=PALETTE["ui_red"], mx=mx, my=my, anim_idx=4)
         self.ui_buttons.append((r_del, "pad_DEL"))
 
         r_go = pygame.Rect(184, 210, 124, 28)
-        self._draw_button(r_go, "JOIN ROOM >>", accent=PALETTE["ui_green"], mx=mx, my=my)
+        self._draw_button(r_go, "JOIN ROOM >>", accent=PALETTE["ui_green"], mx=mx, my=my, anim_idx=4)
         self.ui_buttons.append((r_go, "pad_GO"))
 
         r_back = pygame.Rect(318, 210, 80, 28)
-        self._draw_button(r_back, "BACK", accent=PALETTE["muted"], mx=mx, my=my)
+        self._draw_button(r_back, "BACK", accent=PALETTE["muted"], mx=mx, my=my, anim_idx=4)
         self.ui_buttons.append((r_back, "back"))
+        self._draw_top_fullscreen_btn(mx, my)
 
     def _draw_mp_lobby(self, mx, my):
-        """Mini Militia Room Lobby with Separate Usernames + Interactive Live Map Voting!"""
+        """Mini Militia Room Lobby:
+        - 8 Non-Matching Characters (`<`, `>`, `RND`) with live animated preview!
+        - Host Transfer (`MAKE HOST` button on any other human player's card!).
+        - Host Game Mode, Match Timer, Lives & Flying Bots customizer bar!
+        - Live 5-Map Voting!
+        """
         self._draw_menu_backdrop(1.0 / 60.0)
         self.ui_buttons = []
-        self.assets.draw_text(self.canvas, "MULTIPLAYER ROOM & MAP VOTING", INTERNAL_W // 2, 13, PALETTE["ui_accent"], size="md", center=True)
 
-        # Top Bar: Room Code Card + Bot Settings
-        cbox = pygame.Rect(14, 25, 196, 34)
-        pygame.draw.rect(self.canvas, (14, 22, 38), cbox, border_radius=4)
-        pygame.draw.rect(self.canvas, PALETTE["ui_gold"], cbox, 2, border_radius=4)
-        self.assets.draw_text(self.canvas, f"CODE: {self.net.room_code}", cbox.x + 8, cbox.y + 17, PALETTE["ui_gold"], size="md")
+        # Row 1 (y = 4..23): Room Code + Character Picker + Fullscreen
+        cbox = pygame.Rect(8, 4, 166, 19)
+        pygame.draw.rect(self.canvas, (14, 22, 38), cbox, border_radius=3)
+        pygame.draw.rect(self.canvas, PALETTE["ui_gold"], cbox, 1, border_radius=3)
+        self.assets.draw_text(self.canvas, f"CODE: {self.net.room_code}", cbox.x + 6, cbox.centery, PALETTE["ui_gold"], size="sm")
         if IS_WEB:
-            r_copy = pygame.Rect(cbox.right - 52, cbox.y + 6, 44, 22)
+            r_copy = pygame.Rect(cbox.right - 44, cbox.y + 2, 40, 15)
             self._draw_button(r_copy, "COPY", accent=PALETTE["ui_accent"], mx=mx, my=my, text_size="sm")
             self.ui_buttons.append((r_copy, "lobby_copy"))
 
-        r_bots = pygame.Rect(218, 25, 120, 34)
-        self._draw_button(r_bots, f"BOTS: {self.net.bot_count}", accent=PALETTE["ui_purple"], mx=mx, my=my, text_size="sm")
-        if self.net.is_host:
-            self.ui_buttons.append((r_bots, "lobby_bots"))
+        # Unique Character Selector (`<`, `HERO: NAME`, `>`, `RND`)
+        my_cspec = PLAYER_CHARACTERS[max(0, self.net.my_char_idx) % len(PLAYER_CHARACTERS)]
+        r_cprev = pygame.Rect(180, 4, 20, 19)
+        self._draw_button(r_cprev, "<", accent=my_cspec["color"], mx=mx, my=my, text_size="sm")
+        self.ui_buttons.append((r_cprev, "lobby_char_prev"))
 
-        r_diff = pygame.Rect(344, 25, 122, 34)
-        self._draw_button(r_diff, f"AI: {self.net.bot_diff.upper()}", accent=PALETTE["ui_green"] if self.net.bot_diff == "easy" else PALETTE["ui_red"], mx=mx, my=my, text_size="sm")
-        if self.net.is_host:
-            self.ui_buttons.append((r_diff, "toggle_bot_diff"))
+        c_pill = pygame.Rect(202, 4, 150, 19)
+        pygame.draw.rect(self.canvas, (14, 20, 34), c_pill, border_radius=3)
+        pygame.draw.rect(self.canvas, my_cspec["color"], c_pill, 1, border_radius=3)
+        self.assets.draw_text(
+            self.canvas,
+            f"HERO: {my_cspec['name']} ({my_cspec['role'].split()[0]})",
+            c_pill.centerx,
+            c_pill.centery,
+            my_cspec["color"],
+            size="sm",
+            center=True,
+        )
 
-        # Left Column: Connected Players Roster (Distinct Usernames & Votes!)
-        self.assets.draw_text(self.canvas, "PLAYERS IN ROOM:", 16, 68, PALETTE["muted"], size="sm")
+        r_cnext = pygame.Rect(354, 4, 20, 19)
+        self._draw_button(r_cnext, ">", accent=my_cspec["color"], mx=mx, my=my, text_size="sm")
+        self.ui_buttons.append((r_cnext, "lobby_char_next"))
+
+        r_crnd = pygame.Rect(377, 4, 44, 19)
+        self._draw_button(r_crnd, "RAND", accent=PALETTE["ui_purple"], mx=mx, my=my, text_size="sm")
+        self.ui_buttons.append((r_crnd, "lobby_char_rnd"))
+
+        self._draw_top_fullscreen_btn(mx, my, x=428, y=4, label="FULL")
+
+        # Row 2 (y = 26..45): Host Match Customizer Bar (Mode, Timer, Lives, Bots, AI Diff)
+        mode_spec = MP_MODE_BY_ID.get(self.net.game_mode, MP_GAME_MODES[0])
+        dur_m, dur_s = self.net.duration // 60, self.net.duration % 60
+        lv_label = "INF" if (self.net.game_mode == "brawl" or self.net.lives <= 0) else str(self.net.lives)
+
+        rule_items = [
+            (f"MODE:{mode_spec['name'][:10]}", "lobby_mode", 128, PALETTE["ui_green"]),
+            (f"TIME:{dur_m}:{dur_s:02d}", "lobby_time", 84, PALETTE["ui_gold"]),
+            (f"LIVES:{lv_label}", "lobby_lives", 82, PALETTE["ui_accent"]),
+            (f"BOTS:{self.net.bot_count}", "lobby_bots", 74, PALETTE["ui_purple"]),
+            (f"AI:{self.net.bot_diff.upper()[:4]}", "toggle_bot_diff", 80, PALETTE["ui_green"] if self.net.bot_diff == "easy" else PALETTE["ui_red"]),
+        ]
+        rx = 8
+        for idx, (lbl, act, rw, col) in enumerate(rule_items):
+            rr = pygame.Rect(rx, 26, rw, 19)
+            self._draw_button(rr, lbl, accent=col, mx=mx, my=my, text_size="sm", anim_idx=idx)
+            if self.net.is_host:
+                self.ui_buttons.append((rr, act))
+            rx += rw + 4
+
+        # Left Column (y = 50..205): Connected Players Roster + Character Avatar + `[MAKE HOST]`
+        self.assets.draw_text(self.canvas, "PLAYERS (UNIQUE HEROES):", 10, 52, PALETTE["muted"], size="sm")
         maps = self._all_mp_maps()
         for slot in range(4):
-            ry = 77 + slot * 32
-            sbox = pygame.Rect(14, ry, 212, 28)
+            ry = 60 + slot * 36
+            sbox = pygame.Rect(8, ry, 224, 33)
             pygame.draw.rect(self.canvas, (15, 20, 32), sbox, border_radius=3)
             pinfo = self.net.players.get(slot)
             if pinfo:
-                _, pcol = PLAYER_COLORS[int(pinfo.get("color_idx", slot)) % len(PLAYER_COLORS)]
+                c_idx = int(pinfo.get("char_idx", pinfo.get("color_idx", slot))) % len(PLAYER_CHARACTERS)
+                cspec = PLAYER_CHARACTERS[c_idx]
+                pcol = cspec["color"]
                 pygame.draw.rect(self.canvas, pcol, sbox, 2 if slot == self.net.my_slot else 1, border_radius=3)
-                tag = "*HOST" if slot == self.net.host_slot else ("YOU" if slot == self.net.my_slot else pinfo.get("colo", "NET"))
-                self.assets.draw_text(self.canvas, f"P{slot + 1} {pinfo['name']} [{tag}]", sbox.x + 6, sbox.y + 8, pcol, size="sm")
-                v_m = maps[int(pinfo.get("vote", 0)) % len(maps)]["name"].split("(")[0].strip()[:14]
-                self.assets.draw_text(self.canvas, f"VOTE: {v_m}", sbox.x + 6, sbox.y + 19, PALETTE["ui_gold"], size="sm")
+
+                # Mini animated character sprite inside slot card!
+                pack = self.assets.get_agent_frames(c_idx)
+                spr = pack["r"]["idle"][int(self.bg_time * 2.4) % len(pack["r"]["idle"])]
+                self.canvas.blit(spr, (sbox.x + 4, sbox.y + 5))
+
+                tag = "*HOST" if slot == self.net.host_slot else ("YOU" if slot == self.net.my_slot else pinfo.get("colo", "EDGE"))
+                self.assets.draw_text(self.canvas, f"P{slot + 1} {pinfo['name']} [{tag}]", sbox.x + 25, sbox.y + 9, pcol, size="sm")
+                v_m = maps[int(pinfo.get("vote", 0)) % len(maps)]["name"].split("(")[0].strip()[:10]
+                self.assets.draw_text(self.canvas, f"{cspec['name']} | V:{v_m}", sbox.x + 25, sbox.y + 22, PALETTE["ui_gold"], size="sm")
+
+                # Host can transfer host crown to any other human player in the room!
+                if self.net.is_host and slot != self.net.my_slot:
+                    r_crown = pygame.Rect(sbox.right - 56, sbox.y + 7, 52, 19)
+                    self._draw_button(r_crown, "HOST+", accent=PALETTE["ui_gold"], mx=mx, my=my, text_size="sm")
+                    self.ui_buttons.append((r_crown, f"give_host_{slot}"))
             else:
                 pygame.draw.rect(self.canvas, (42, 52, 72), sbox, 1, border_radius=3)
                 human_cnt = len(self.net.players)
                 empty_before = sum(1 for s_i in range(slot) if s_i not in self.net.players)
-                lbl = f"P{slot + 1}: AI BOT ({self.net.bot_diff.upper()})" if empty_before < self.net.bot_count and human_cnt + empty_before < 4 else f"P{slot + 1}: OPEN SLOT (JOIN WITH CODE)"
-                self.assets.draw_text(self.canvas, lbl, sbox.x + 6, sbox.y + 14, PALETTE["muted"], size="sm")
+                lbl = (
+                    f"P{slot + 1}: FLYING BOT ({self.net.bot_diff.upper()})"
+                    if empty_before < self.net.bot_count and human_cnt + empty_before < 4
+                    else f"P{slot + 1}: OPEN (JOIN CODE {self.net.room_code})"
+                )
+                self.assets.draw_text(self.canvas, lbl, sbox.x + 8, sbox.centery, PALETTE["muted"], size="sm")
 
-        # Right Column: Live Map Voting List (Click Any Map to Vote!)
-        self.assets.draw_text(self.canvas, "CLICK MAP TO VOTE:", 236, 68, PALETTE["ui_gold"], size="sm")
+        # Right Column (y = 50..205): Live 5-Map Voting List
+        self.assets.draw_text(self.canvas, "CLICK MAP TO VOTE:", 240, 52, PALETTE["ui_gold"], size="sm")
         for m_i, mp in enumerate(maps[:5]):
-            ry = 77 + m_i * 25
-            r_vote = pygame.Rect(234, ry, 232, 22)
+            ry = 60 + m_i * 28
+            r_vote = pygame.Rect(238, ry, 234, 24)
             v_cnt = int(self.net.votes.get(str(m_i), 0))
             is_winning = (m_i == (self.net.map_idx % len(maps)))
             my_pick = (m_i == self.net.my_vote)
@@ -856,36 +1225,43 @@ class LutuputuGame:
             badge = f" [{v_cnt}V]" if v_cnt > 0 else ""
             prefix = "> " if is_winning else ("+ " if my_pick else "")
             acc = PALETTE["ui_green"] if is_winning else (PALETTE["ui_gold"] if my_pick else PALETTE["ui_accent"])
-            self._draw_button(r_vote, f"{prefix}{short_m}{badge}", selected=my_pick, accent=acc, mx=mx, my=my, text_size="sm")
+            self._draw_button(r_vote, f"{prefix}{short_m}{badge}", selected=my_pick, accent=acc, mx=mx, my=my, text_size="sm", anim_idx=m_i)
             self.ui_buttons.append((r_vote, f"vote_map_{m_i}"))
 
-        win_name = maps[self.net.map_idx % len(maps)]["name"].split("(")[0].strip()
-        self.assets.draw_text(self.canvas, f"{self.net.status_text}  |  WINNING MAP: {win_name}", INTERNAL_W // 2, 214, PALETTE["ui_green"], size="sm", center=True)
-
-        if self.net.is_host:
-            r_go = pygame.Rect(78, 228, 192, 30)
-            self._draw_button(r_go, "START VOTED MAP >>", selected=True, accent=PALETTE["ui_green"], mx=mx, my=my)
-            self.ui_buttons.append((r_go, "lobby_launch"))
+        # Status / Error / Toast Line
+        win_name = maps[self.net.map_idx % len(maps)]["name"].split("(")[0].strip()[:15]
+        if self.net.room_error:
+            st_line, st_col = self.net.room_error, PALETTE["ui_red"]
+        elif self.net.toast_timer > 0 and self.net.toast_text:
+            st_line, st_col = f"{self.net.toast_text}  |  MAP: {win_name}", PALETTE["ui_gold"]
         else:
-            self.assets.draw_text(self.canvas, "VOTE ABOVE - WAITING FOR HOST TO LAUNCH...", 164, 243, PALETTE["ui_gold"], size="sm", center=True)
+            st_line, st_col = f"{self.net.status_text} | MAP: {win_name}", PALETTE["ui_green"]
+        self.assets.draw_text(self.canvas, st_line, INTERNAL_W // 2, 215, st_col, size="sm", center=True)
 
-        r_leave = pygame.Rect(286, 228, 116, 30)
-        self._draw_button(r_leave, "LEAVE ROOM", accent=PALETTE["ui_red"], mx=mx, my=my)
+        if self.net.is_host and not self.net.room_error:
+            r_go = pygame.Rect(68, 229, 202, 30)
+            self._draw_button(r_go, "START VOTED MATCH >>", selected=True, accent=PALETTE["ui_green"], mx=mx, my=my, anim_idx=5)
+            self.ui_buttons.append((r_go, "lobby_launch"))
+        elif not self.net.room_error:
+            self.assets.draw_text(self.canvas, "PICK HERO & VOTE - WAITING FOR HOST...", 164, 244, PALETTE["ui_gold"], size="sm", center=True)
+
+        r_leave = pygame.Rect(286, 229, 122, 30)
+        self._draw_button(r_leave, "LEAVE ROOM", accent=PALETTE["ui_red"], mx=mx, my=my, anim_idx=5)
         self.ui_buttons.append((r_leave, "back"))
 
     def _draw_options_menu(self, mx, my):
         self._draw_menu_backdrop(1.0 / 60.0)
-        self.assets.draw_text(self.canvas, "OPTIONS & KEY BINDS (CLICK ACTION TO REBIND)", INTERNAL_W // 2, 13, PALETTE["ui_gold"], size="md", center=True)
+        self.assets.draw_text(self.canvas, "OPTIONS, KEYBINDS & MOBILE HUD", INTERNAL_W // 2, 12, PALETTE["ui_gold"], size="md", center=True)
         self.options_buttons = []
 
         for idx, (act_id, label) in enumerate(KEYBIND_LABELS):
             col_i = idx % 2
             row_i = idx // 2
             bx = 16 + col_i * 228
-            by = 27 + row_i * 22
+            by = 25 + row_i * 22
             r = pygame.Rect(bx, by, 218, 19)
             waiting = (self.awaiting_rebind_key == act_id)
-            hovered = r.collidepoint(mx, my)
+            hovered = (not self.touch.is_mobile_active()) and r.collidepoint(mx, my)
             bg = (70, 52, 18) if waiting else ((26, 42, 64) if hovered else (16, 20, 33))
             border = PALETTE["ui_gold"] if waiting else (PALETTE["ui_accent"] if hovered else PALETTE["ui_border"])
             pygame.draw.rect(self.canvas, bg, r, border_radius=2)
@@ -896,69 +1272,91 @@ class LutuputuGame:
             self.options_buttons.append((r, f"rebind_{act_id}"))
 
         toggles = [
-            (f"SFX:{int(self.settings.sfx_volume * 100)}%", "opt_sfx"),
-            (f"MUS:{int(self.settings.music_volume * 100)}%", "opt_music"),
-            (f"SHAKE:{'ON' if self.settings.screen_shake else 'OFF'}", "opt_shake"),
-            (f"MOUSE AIM:{'ON' if self.settings.mouse_aim else 'OFF'}", "opt_mouse"),
-            (f"VFX:{'MED' if self.settings.particles_high else 'CLEAN'}", "opt_particles"),
+            (f"SFX:{int(self.settings.sfx_volume * 100)}%", "opt_sfx", 72),
+            (f"MUS:{int(self.settings.music_volume * 100)}%", "opt_music", 72),
+            (f"SHAKE:{'ON' if self.settings.screen_shake else 'OFF'}", "opt_shake", 76),
+            (f"AIM:{'MOUSE' if self.settings.mouse_aim else 'KEYS'}", "opt_mouse", 80),
+            (f"VFX:{'MED' if self.settings.particles_high else 'CLEAN'}", "opt_particles", 76),
+            (f"TOUCH:{self.settings.touch_mode.upper()}", "opt_touch", 76),
         ]
-        tx = 14
-        for lbl, act in toggles:
-            tw = 85 if "MOUSE" not in lbl else 108
-            r = pygame.Rect(tx, 190, tw, 24)
+        tx = 8
+        for lbl, act, tw in toggles:
+            r = pygame.Rect(tx, 184, tw, 22)
             self._draw_button(r, lbl, accent=PALETTE["ui_accent"], mx=mx, my=my, text_size="sm")
             self.options_buttons.append((r, act))
-            tx += tw + 4
+            tx += tw + 3
 
-        r_reset = pygame.Rect(84, 224, 146, 28)
-        self._draw_button(r_reset, "RESET DEFAULTS", accent=PALETTE["ui_red"], mx=mx, my=my)
+        r_medit = pygame.Rect(16, 214, 152, 28)
+        self._draw_button(r_medit, "MOBILE HUD EDITOR", accent=PALETTE["ui_purple"], mx=mx, my=my, text_size="sm")
+        self.options_buttons.append((r_medit, "goto_touch_editor"))
+
+        r_reset = pygame.Rect(178, 214, 136, 28)
+        self._draw_button(r_reset, "RESET DEFAULTS", accent=PALETTE["ui_red"], mx=mx, my=my, text_size="sm")
         self.options_buttons.append((r_reset, "opt_reset"))
 
-        r_back = pygame.Rect(250, 224, 146, 28)
+        r_back = pygame.Rect(324, 214, 140, 28)
         self._draw_button(r_back, "SAVE & BACK", accent=PALETTE["ui_green"], mx=mx, my=my)
         self.options_buttons.append((r_back, "back"))
+
+        fs_r = self.touch.draw_fullscreen_badge(self.canvas, self.assets, INTERNAL_W - 48, 3, 42, 17, mx=mx, my=my, label="FULL")
+        if not IS_WEB:
+            self.options_buttons.append((fs_r, "toggle_fullscreen"))
         self.ui_buttons = self.options_buttons
 
     def _draw_pause_overlay(self, mx, my):
+        p = self._overlay_ease(0.20)
         ov = pygame.Surface((INTERNAL_W, INTERNAL_H), pygame.SRCALPHA)
-        ov.fill((8, 10, 18, 190))
+        ov.fill((8, 10, 18, int(190 * p)))
         self.canvas.blit(ov, (0, 0))
-        self.assets.draw_text(self.canvas, "GAME PAUSED", INTERNAL_W // 2, 50, PALETTE["ui_accent"], size="lg", center=True)
+        dy = int(round((1.0 - p) * 14))
+        self.assets.draw_text(self.canvas, "GAME PAUSED", INTERNAL_W // 2, 46 - dy, PALETTE["ui_accent"], size="lg", center=True)
 
         self.ui_buttons = []
         items = [
             ("RESUME", "resume", PALETTE["ui_green"]),
-            ("OPTIONS / KEYBINDS", "goto_options", PALETTE["ui_gold"]),
-            ("RESTART", "restart", PALETTE["ui_accent"]),
+            ("OPTIONS / MOBILE HUD", "goto_options", PALETTE["ui_gold"]),
+            ("RESTART / ROOM", "restart", PALETTE["ui_accent"]),
             ("MAIN MENU", "quit_to_menu", PALETTE["ui_red"]),
         ]
         for idx, (lbl, act, col) in enumerate(items):
-            r = pygame.Rect(INTERNAL_W // 2 - 95, 82 + idx * 35, 190, 27)
-            self._draw_button(r, lbl, selected=(self.menu_cursor == idx), accent=col, mx=mx, my=my)
+            r = pygame.Rect(INTERNAL_W // 2 - 102, 78 + idx * 35 + dy, 204, 27)
+            self._draw_button(r, lbl, selected=(self.menu_cursor == idx), accent=col, mx=mx, my=my, anim_idx=idx)
             self.ui_buttons.append((r, act))
+        self._draw_top_fullscreen_btn(mx, my)
 
     def _draw_match_over_overlay(self, mx, my):
+        p = self._overlay_ease(0.24)
         ov = pygame.Surface((INTERNAL_W, INTERNAL_H), pygame.SRCALPHA)
-        ov.fill((8, 10, 18, 205))
+        ov.fill((8, 10, 18, int(208 * p)))
         self.canvas.blit(ov, (0, 0))
+        dy = int(round((1.0 - p) * 14))
 
         la = self.world.local_agent
         self.ui_buttons = []
 
         if self.world.mode == "multiplayer":
-            self.assets.draw_text(self.canvas, f"WINNER: {self.world.winner_name}!", INTERNAL_W // 2, 26, PALETTE["ui_gold"], size="lg", center=True)
-            self.assets.draw_text(self.canvas, "MINI MILITIA FINAL SCOREBOARD", INTERNAL_W // 2, 46, PALETTE["ui_accent"], size="sm", center=True)
+            self.assets.draw_text(self.canvas, f"WINNER: {self.world.winner_name}!", INTERNAL_W // 2, 22 - dy, PALETTE["ui_gold"], size="lg", center=True)
+            mode_nm = MP_MODE_BY_ID.get(self.world.game_mode, MP_GAME_MODES[0])["name"]
+            if self.net.active:
+                ret_s = max(0, int(math.ceil(self.world.post_match_timer)))
+                sub = f"{mode_nm} SCOREBOARD  |  BACK TO ROOM IN {ret_s}s..."
+            else:
+                sub = f"MINI MILITIA {mode_nm} FINAL SCOREBOARD"
+            self.assets.draw_text(self.canvas, sub, INTERNAL_W // 2, 42 - dy, PALETTE["ui_accent"], size="sm", center=True)
 
             ranked = sorted(self.world.agents.values(), key=lambda a: (a.score, a.kills, a.lives), reverse=True)
             for idx, ag in enumerate(ranked[:4]):
-                ry = 62 + idx * 28
-                box = pygame.Rect(58, ry, INTERNAL_W - 116, 24)
+                ry = 58 + idx * 29 + dy
+                box = pygame.Rect(52, ry, INTERNAL_W - 104, 25)
                 pygame.draw.rect(self.canvas, (16, 22, 36), box, border_radius=3)
                 pygame.draw.rect(self.canvas, ag.color, box, 2 if idx == 0 else 1, border_radius=3)
-                self.assets.draw_text(self.canvas, f"#{idx + 1}  {ag.name}", box.x + 10, box.centery, ag.color, size="md")
+                pack = self.assets.get_agent_frames(ag.char_idx)
+                self.canvas.blit(pack["r"]["idle"][0], (box.x + 5, box.y + 1))
+                self.assets.draw_text(self.canvas, f"#{idx + 1} {ag.name}", box.x + 26, box.centery, ag.color, size="md")
+                lv_txt = "INF" if self.world.unlimited_lives else str(ag.lives)
                 self.assets.draw_text(
                     self.canvas,
-                    f"SCORE: {ag.score}   K:{ag.kills}   D:{ag.deaths}   LIVES:{ag.lives}",
+                    f"SCORE: {ag.score}   K:{ag.kills}   D:{ag.deaths}   L:{lv_txt}",
                     box.right - 10,
                     box.centery,
                     PALETTE["white"],
@@ -968,29 +1366,29 @@ class LutuputuGame:
 
             bx = 58
             if self.net.active:
-                r_lob = pygame.Rect(bx, 192, 180, 30)
-                self._draw_button(r_lob, "ROOM & VOTE MAP", selected=True, accent=PALETTE["ui_green"], mx=mx, my=my)
+                r_lob = pygame.Rect(bx, 192 + dy, 184, 30)
+                self._draw_button(r_lob, "ROOM MENU NOW >>", selected=True, accent=PALETTE["ui_green"], mx=mx, my=my)
                 self.ui_buttons.append((r_lob, "back_to_lobby"))
-                bx += 192
+                bx += 194
             else:
-                r_re = pygame.Rect(bx, 192, 180, 30)
+                r_re = pygame.Rect(bx, 192 + dy, 184, 30)
                 self._draw_button(r_re, "PLAY AGAIN", selected=True, accent=PALETTE["ui_green"], mx=mx, my=my)
                 self.ui_buttons.append((r_re, "restart"))
-                bx += 192
+                bx += 194
 
-            r_menu = pygame.Rect(bx, 192, 172, 30)
+            r_menu = pygame.Rect(bx, 192 + dy, 170, 30)
             self._draw_button(r_menu, "MAIN MENU", accent=PALETTE["ui_red"], mx=mx, my=my)
             self.ui_buttons.append((r_menu, "quit_to_menu"))
             return
 
         headline = "MISSION ACCOMPLISHED!" if self.world.victory else "AGENT ELIMINATED"
         hcol = PALETTE["ui_green"] if self.world.victory else PALETTE["ui_red"]
-        self.assets.draw_text(self.canvas, headline, INTERNAL_W // 2, 58, hcol, size="lg", center=True)
+        self.assets.draw_text(self.canvas, headline, INTERNAL_W // 2, 58 - dy, hcol, size="lg", center=True)
         if la:
             stats = f"SCORE: {la.score}   |   KILLS: {la.kills}   |   LIVES LEFT: {la.lives}"
-            self.assets.draw_text(self.canvas, stats, INTERNAL_W // 2, 88, PALETTE["white"], size="md", center=True)
+            self.assets.draw_text(self.canvas, stats, INTERNAL_W // 2, 88 - dy, PALETTE["white"], size="md", center=True)
 
-        y0 = 118
+        y0 = 118 + dy
         if self.world.mode == "singleplayer" and self.world.victory:
             r_next = pygame.Rect(INTERNAL_W // 2 - 95, y0, 190, 28)
             self._draw_button(r_next, "NEXT MISSION >>", selected=True, accent=PALETTE["ui_green"], mx=mx, my=my)
@@ -1028,7 +1426,7 @@ class LutuputuGame:
             self.update(dt, mx, my)
             self.draw(mx, my)
             await asyncio.sleep(0)
-        self.net.close()
+        self.net.leave_room()
         pygame.quit()
 
 

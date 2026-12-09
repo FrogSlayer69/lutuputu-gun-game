@@ -14,6 +14,7 @@ from src.config import (
     WEAPON_ORDER,
     POWERS,
     POWER_BY_ID,
+    PLAYER_CHARACTERS,
 )
 from src.vfx import GhostTrail, Shockwave, PixelParticle
 
@@ -198,10 +199,14 @@ class Agent:
     CRAWL_W = 16
     CRAWL_H = 10
 
-    def __init__(self, slot_id, name, color, x, y, room_id=0, lives=5, is_bot=False, is_remote=False):
+    def __init__(self, slot_id, name, color, x, y, room_id=0, lives=5, is_bot=False, is_remote=False, char_idx=None):
         self.slot_id = slot_id
         self.name = name
-        self.color = color
+        if char_idx is None:
+            matched = next((c["id"] for c in PLAYER_CHARACTERS if c["color"] == tuple(color)), slot_id % len(PLAYER_CHARACTERS))
+            char_idx = matched
+        self.char_idx = int(char_idx) % len(PLAYER_CHARACTERS)
+        self.color = PLAYER_CHARACTERS[self.char_idx]["color"] if color is None else color
         self.room_id = room_id
         self.x = float(x)
         self.y = float(y)
@@ -272,6 +277,36 @@ class Agent:
         self.bot_fire_burst = 0.0
         self.bot_aim_offset = 0.0
         self.bot_strafe = 1
+        self.bot_fly_timer = 0.0
+        self.bot_fly_cooldown = random.uniform(0.8, 2.4)
+
+    def set_character(self, char_idx):
+        self.char_idx = int(char_idx) % len(PLAYER_CHARACTERS)
+        self.color = PLAYER_CHARACTERS[self.char_idx]["color"]
+
+    def apply_mode_loadout(self, game_mode):
+        if game_mode == "sniper":
+            self.weapons = {"pistol": -1, "railgun": 40, "tesla": 80}
+            self.current_weapon = "railgun"
+            self.give_power("double_jump")
+            self.give_power("phase_dash")
+        elif game_mode == "heavy":
+            self.weapons = {"pistol": -1, "rpg": 24, "flamethrower": 300, "minigun": 320, "plasma": 45}
+            self.current_weapon = "rpg"
+            self.give_power("overcharge")
+            self.give_power("micro_missiles")
+        elif game_mode == "spy":
+            self.weapons = {"pistol": -1, "shotgun": 30}
+            self.current_weapon = "pistol"
+            self.shield_durability = SHIELD_MAX_DURABILITY
+            self.give_power("stealth_camo")
+            self.give_power("chrono_slow")
+            self.give_power("emp_blast")
+        else:
+            if "carbine" not in self.weapons or self.weapons.get("carbine", 0) < 80:
+                self.weapons["carbine"] = 140
+            if self.current_weapon not in self.weapons:
+                self.current_weapon = "carbine"
 
     @property
     def w(self):
@@ -441,7 +476,8 @@ class Agent:
         self.alive = False
         self.deaths += 1
         self.streak = 0
-        self.lives = max(0, self.lives - 1)
+        if not getattr(world, "unlimited_lives", False):
+            self.lives = max(0, self.lives - 1)
         self.shield_up = False
         self.burn_timer = 0.0
         world.audio.play("death")
@@ -458,9 +494,10 @@ class Agent:
                 streak_tag = f" [x{killer.streak} STREAK +{bonus}]" if killer.streak >= 2 else f" (+{bonus})"
                 world.add_killfeed(f"{killer.name} KO'd {self.name}{streak_tag}")
         else:
-            world.add_killfeed(f"{self.name} DOWN ({self.lives} LIVES LEFT)")
+            lv_txt = "INF" if getattr(world, "unlimited_lives", False) else f"{self.lives} LIVES"
+            world.add_killfeed(f"{self.name} DOWN ({lv_txt} LEFT)")
 
-        if self.slot_id == world.local_slot and world.mode == "multiplayer":
+        if not self.is_remote and world.mode == "multiplayer":
             world.net_events_out.append({
                 "t": "ko",
                 "victim": self.slot_id,
@@ -468,9 +505,10 @@ class Agent:
                 "lives": self.lives,
             })
 
-        self.respawn_timer = 1.80 if self.lives > 0 else -1.0
+        can_respawn = getattr(world, "unlimited_lives", False) or self.lives > 0
+        self.respawn_timer = 1.70 if can_respawn else -1.0
 
-    def respawn(self, x, y, room_id):
+    def respawn(self, x, y, room_id, game_mode="dm"):
         self.x = float(x)
         self.y = float(y)
         self.room_id = room_id
@@ -485,8 +523,7 @@ class Agent:
         self.jetpack_fuel = JETPACK_MAX_FUEL
         self.invuln_timer = 2.0
         self.burn_timer = 0.0
-        if "carbine" not in self.weapons or self.weapons.get("carbine", 0) < 60:
-            self.weapons["carbine"] = 100
+        self.apply_mode_loadout(game_mode)
 
     def activate_power(self, world):
         pid = self.current_power_id
@@ -600,9 +637,9 @@ class Agent:
         if not self.alive:
             if self.respawn_timer > 0:
                 self.respawn_timer -= dt
-                if self.respawn_timer <= 0 and self.lives > 0:
+                if self.respawn_timer <= 0 and (self.lives > 0 or getattr(world, "unlimited_lives", False)):
                     sx, sy, sroom = world.pick_spawn_for(self)
-                    self.respawn(sx, sy, sroom)
+                    self.respawn(sx, sy, sroom, getattr(world, "game_mode", "dm"))
             return
 
         self.idle_timer += dt
@@ -874,7 +911,7 @@ class Agent:
         if not self.alive:
             return
 
-        pack = assets.get_agent_frames(self.color)
+        pack = assets.get_agent_frames(self.char_idx)
         side_key = "r" if self.facing >= 0 else "l"
         bank = pack[("flash_" + side_key) if self.hit_flash_timer > 0 else side_key]
 
