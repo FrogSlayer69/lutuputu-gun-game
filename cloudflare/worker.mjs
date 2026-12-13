@@ -10,14 +10,14 @@ import { DurableObject } from "cloudflare:workers";
  *   Map Voting, late/reconnected match catch-up, and synchronized post-match return to Room Lobby.
  */
 const ORIGIN = "https://frogslayer69.github.io/lutuputu-gun-game";
-const BUILD = "v5_phase6";
+const BUILD = "v5_phase7";
 
 const MAX_SLOTS = 4;
 const NCHAR = 8;
 const MAP_COUNT = 5;
 const RECONNECT_GRACE_MS = 60000;
 const BOT_NAMES = ["VIPER", "COBRA", "FALCON", "SPECTRE"];
-const GAME_MODES = ["dm", "brawl", "sniper", "heavy", "spy", "hack", "doors", "jet_bombing", "dismantle_bombs", "pass_bomb", "drones"];
+const GAME_MODES = ["dm", "brawl", "sniper", "heavy", "spy", "hack", "doors", "jet_bombing", "jet_fighter", "dismantle_bombs", "pass_bomb", "drones"];
 
 const DEFAULT_CFG = {
   created: 0,

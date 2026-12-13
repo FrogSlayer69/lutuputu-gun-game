@@ -899,7 +899,7 @@ class AssetBank:
             min(255, team_color[2] + 55),
         )
 
-        raw = {"idle": [], "run": [], "jump_up": [], "jump_fall": [], "fly": [], "crawl": []}
+        raw = {"idle": [], "run": [], "jump_up": [], "jump_fall": [], "fly": [], "climb": [], "crawl": []}
 
         def draw_upper_body(s, bob, lean_x, ribbon_wave, jet_glow=False):
             # Jetpack on back (twin metallic cylinders)
@@ -1049,7 +1049,35 @@ class AssetBank:
             pygame.draw.rect(sf, boots, (8, 18, 3, 2))
             raw["fly"].append(add_pixel_outline(sf))
 
-        # 5. Smooth 4-Frame Military Elbow-Crawl (20x10 base -> flush on row 9!)
+        # 5. Four-frame rope climb: alternating reaches, braced boots, and a visible harness clip.
+        for cf in range(4):
+            cs = pygame.Surface((16, 21), pygame.SRCALPHA)
+            draw_upper_body(cs, bob=cf % 2, lean_x=0, ribbon_wave=(cf % 2) * 2 - 1)
+            reach_left = cf % 2 == 0
+            high_hand = (5, 2) if reach_left else (12, 5)
+            low_hand = (12, 7) if reach_left else (5, 3)
+            for shoulder, hand in (((5, 8), high_hand), ((11, 9), low_hand)):
+                pygame.draw.line(cs, (18, 21, 30), shoulder, hand, 3)
+                pygame.draw.line(cs, mid_suit, shoulder, hand, 1)
+                pygame.draw.rect(cs, skin, (hand[0] - 1, hand[1] - 1, 3, 2))
+            # Crossing webbing and a tiny metal carabiner make the climbing kit readable at game scale.
+            pygame.draw.line(cs, (20, 24, 34), (5, 10), (10, 14), 2)
+            pygame.draw.line(cs, bright_band, (5, 10), (10, 14), 1)
+            pygame.draw.rect(cs, (35, 42, 56), (10, 13, 3, 3))
+            pygame.draw.rect(cs, (237, 195, 83), (11, 13, 1, 2))
+            if reach_left:
+                pygame.draw.rect(cs, dark_suit, (5, 14, 3, 4))
+                pygame.draw.rect(cs, mid_suit, (9, 13, 3, 5))
+                pygame.draw.rect(cs, boots, (4, 17, 3, 3))
+                pygame.draw.rect(cs, boots, (10, 17, 3, 3))
+            else:
+                pygame.draw.rect(cs, mid_suit, (5, 13, 3, 5))
+                pygame.draw.rect(cs, dark_suit, (9, 14, 3, 4))
+                pygame.draw.rect(cs, boots, (5, 17, 3, 3))
+                pygame.draw.rect(cs, boots, (9, 17, 3, 3))
+            raw["climb"].append(add_pixel_outline(cs))
+
+        # 6. Smooth 4-Frame Military Elbow-Crawl (20x10 base -> flush on row 9!)
         for cstep in range(4):
             cs = pygame.Surface((20, 10), pygame.SRCALPHA)
             off = cstep % 2

@@ -13,8 +13,9 @@ from src.assets import AssetBank
 from src.audio import SoundManager
 from src.config import FIXED_DT, MP_GAME_MODES, PLAYER_CHARACTERS, Settings, WEAPONS
 from src.entities import Projectile
-from src.levels import MULTIPLAYER_MAPS
+from src.levels import MULTIPLAYER_MAPS, SINGLEPLAYER_LEVELS
 from src.vfx import VFXManager
+from src.vehicles import draw_sprite_stack_vehicle
 from src.world import CombatWorld
 
 
@@ -136,6 +137,117 @@ class ArenaSmokeTests(unittest.TestCase):
         agent._move_and_collide(FIXED_DT, OpenRoom(), world)
         self.assertEqual(agent.y, 1.0)
         self.assertEqual(agent.vy, 0.0)
+
+    def test_rope_climbing_uses_an_animated_harness_pose(self):
+        world = CombatWorld(
+            copy.deepcopy(MULTIPLAYER_MAPS[0]), "multiplayer", self.settings,
+            self.assets, self.audio, self.vfx, local_slot=0,
+        )
+        agent = world.add_agent(0, "LOCAL", PLAYER_CHARACTERS[0]["color"], char_idx=0)
+        room = world.rooms[agent.room_id]
+        rope = room.ropes[0]
+        agent.x = float(rope["x"] - agent.w * 0.5)
+        agent.y = float(rope["y1"] + 18)
+        agent.vy = 0.0
+        agent.on_ground = False
+        climb_input = {"up": True, "down": False, "jetpack": False, "mouse_aim_active": False}
+
+        seen_frames = set()
+        for _ in range(5):
+            agent.update_physics(FIXED_DT, climb_input, room, world, self.assets.get_agent_frames(agent.char_idx))
+            sprite, pose, frame = agent._body_sprite_info(self.assets)
+            self.assertEqual(pose, "climb")
+            seen_frames.add(frame)
+
+        self.assertGreaterEqual(len(seen_frames), 2)
+        self.assertEqual(len(self.assets.get_agent_frames(agent.char_idx)["r"]["climb"]), 4)
+
+    def test_map_pickup_chests_rest_on_nearest_platform(self):
+        snapped_count = 0
+        for map_data in [*MULTIPLAYER_MAPS, *SINGLEPLAYER_LEVELS]:
+            world = CombatWorld(
+                copy.deepcopy(map_data), "singleplayer", self.settings,
+                self.assets, self.audio, VFXManager(self.settings),
+            )
+            for room in world.rooms.values():
+                for pickup in room.pickups:
+                    sprite = self.assets.pickups.get(pickup["kind"], self.assets.pickups["weapon"])
+                    self.assertIsNotNone(pickup["support_y"])
+                    self.assertAlmostEqual(pickup["y"] + sprite.get_height(), pickup["support_y"])
+                    snapped_count += 1
+        self.assertGreater(snapped_count, 0)
+
+    def test_sprite_stack_vehicles_change_shape_when_banked(self):
+        for kind in ("drone", "jet"):
+            flat = pygame.Surface((100, 60), pygame.SRCALPHA)
+            banked = pygame.Surface((100, 60), pygame.SRCALPHA)
+            draw_sprite_stack_vehicle(flat, kind, (50, 30), roll=0.0, phase=0.3)
+            draw_sprite_stack_vehicle(banked, kind, (50, 30), roll=0.55, phase=0.3)
+            self.assertNotEqual(pygame.image.tobytes(flat, "RGBA"), pygame.image.tobytes(banked, "RGBA"))
+
+    def test_drone_assault_spawns_controllable_rebuilding_sprite_stack_drones(self):
+        world = CombatWorld(
+            copy.deepcopy(MULTIPLAYER_MAPS[0]), "multiplayer", self.settings,
+            self.assets, self.audio, VFXManager(self.settings), local_slot=0,
+            game_mode="drones",
+        )
+        pilot = world.add_agent(0, "PILOT", PLAYER_CHARACTERS[0]["color"], char_idx=0)
+        world.add_agent(1, "OPPONENT", PLAYER_CHARACTERS[1]["color"], is_remote=True, char_idx=1)
+        self.assertTrue(pilot.drone_active)
+        self.assertTrue(pilot.power_active("remote_drone"))
+        self.assertEqual(pilot.drone_hp, 6)
+        start_x = pilot.drone_x
+        control = {"left": False, "right": True, "up": False, "down": False,
+                   "shoot": True, "jetpack": False, "mouse_aim_active": False, "aim_angle": 0.0}
+        world.update(FIXED_DT, control)
+        self.assertGreater(pilot.drone_x, start_x)
+        self.assertLess(pilot.drone_roll, 0.0)
+        self.assertTrue(world.projectiles)
+
+        self.assertTrue(world._damage_drones_at(pilot.room_id, pilot.drone_x, pilot.drone_y, 1, 6, radius=20.0))
+        self.assertFalse(pilot.drone_active)
+        self.assertGreater(pilot.drone_rebuild_timer, 0.0)
+        neutral = {"left": False, "right": False, "shoot": False, "jetpack": False, "mouse_aim_active": False}
+        for _ in range(245):
+            world.update(FIXED_DT, neutral)
+        self.assertTrue(pilot.drone_active)
+        self.assertEqual(pilot.drone_hp, pilot.drone_max_hp)
+
+    def test_jet_fighter_mode_shows_strafe_pass_and_awards_shootdown(self):
+        world = CombatWorld(
+            copy.deepcopy(MULTIPLAYER_MAPS[0]), "multiplayer", self.settings,
+            self.assets, self.audio, VFXManager(self.settings), local_slot=0,
+            game_mode="jet_fighter",
+        )
+        shooter = world.add_agent(0, "PILOT", PLAYER_CHARACTERS[0]["color"], char_idx=0)
+        target = world.add_agent(1, "TARGET", PLAYER_CHARACTERS[1]["color"], is_remote=True, char_idx=1)
+        world.clock_time = 12.0
+        world.next_jet_fighter = 0.0
+        world._update_jet_fighter_mode(0.0)
+        self.assertIsNotNone(world.jet_warning)
+        world.jet_warning["timer"] = 0.01
+        world._update_jet_fighter_mode(0.02)
+        self.assertIsNotNone(world.jet_fighter_run)
+        fighter = world.jet_fighter_run
+
+        for _ in range(12):
+            world._update_jet_fighter_mode(0.05)
+        self.assertTrue(any(projectile.owner_id == -3 for projectile in world.projectiles))
+
+        fighter["hp"] = 1
+        aim_dt = FIXED_DT
+        predicted_x = fighter["x"] + fighter["direction"] * fighter["speed"] * aim_dt
+        predicted_phase = fighter["phase"] + aim_dt
+        predicted_y = fighter["base_y"] + math.sin(predicted_phase * 4.2) * 4.0
+        world.projectiles.append(Projectile(
+            880, shooter.slot_id, "player", fighter["room"], predicted_x, predicted_y,
+            0.0, 0.0, 2, kind="bullet",
+        ))
+        old_score = shooter.score
+        world.update(aim_dt, {"left": False, "right": False, "shoot": False, "jetpack": False, "mouse_aim_active": False})
+        self.assertIsNone(world.jet_fighter_run)
+        self.assertEqual(shooter.score, old_score + 300)
+        self.assertTrue(target.alive)
 
     def test_hide_box_can_be_exited_by_interact_or_movement(self):
         for exit_input in ({"door_pressed": True}, {"right": True}, {"jump_pressed": True}):

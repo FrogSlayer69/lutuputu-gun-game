@@ -23,6 +23,7 @@ from src.config import (
 )
 from src.entities import Projectile, Agent, Enemy
 from src.vfx import LightningArc, Shockwave, PixelParticle
+from src.vehicles import draw_sprite_stack_vehicle
 
 
 class MiniPerson:
@@ -350,6 +351,9 @@ class CombatWorld:
 
         self.title = level_data.get("name", "FACILITY")
         self.rooms = {int(r["id"]): Room(r) for r in level_data["rooms"]}
+        for room in self.rooms.values():
+            for pickup in room.pickups:
+                self._snap_pickup_to_surface(room, pickup)
         self.agents = {}
         self.enemies = []
         self.projectiles = []
@@ -369,6 +373,8 @@ class CombatWorld:
         self.pass_bomb_timer = 12.0
         self.jet_warning = None
         self.next_jet_bomb = 14.0
+        self.jet_fighter_run = None
+        self.next_jet_fighter = 7.0
         self.next_medkit_spawn = random.uniform(12.0, 18.0)
         self.next_grenade_spawn = random.uniform(23.0, 34.0)
         self.next_steel_umbrella_spawn = random.uniform(58.0, 82.0)
@@ -405,6 +411,20 @@ class CombatWorld:
             for e in r_data.get("enemies", []):
                 self.enemies.append(Enemy(self.next_enemy_id, e["kind"], e["x"], e["y"], room_id=rid))
                 self.next_enemy_id += 1
+
+    def _snap_pickup_to_surface(self, room, pickup):
+        """Ground a pickup on the nearest platform below its authored position."""
+        sprite = self.assets.pickups.get(pickup.get("kind"), self.assets.pickups["weapon"])
+        column = max(0, min(room.cols - 1, int((pickup["x"] + sprite.get_width() * 0.5) // TILE_SIZE)))
+        first_row = max(0, min(room.rows - 1, int(pickup["y"] // TILE_SIZE)))
+        for tile_row in range(first_row, room.rows):
+            if room.tile_at(column, tile_row) in room.SOLID_TILES + room.ONEWAY_TILES:
+                surface_y = tile_row * TILE_SIZE
+                pickup["y"] = float(surface_y - sprite.get_height())
+                pickup["support_y"] = surface_y
+                return surface_y
+        pickup["support_y"] = None
+        return None
 
     def add_agent(self, slot_id, name, color, lives=5, is_bot=False, is_remote=False, char_idx=None):
         """Spawn ALL players in start_room (Room 0) at clear visible positions so players IMMEDIATELY see each other!"""
@@ -974,6 +994,7 @@ class CombatWorld:
             if owner.drone_hp <= 0:
                 owner.drone_active = False
                 owner.power_timers["remote_drone"] = 0.0
+                owner.drone_rebuild_timer = 4.0 if self.game_mode == "drones" else 0.0
                 self.vfx.add_text(owner.drone_x, owner.drone_y - 9, "DRONE DOWN", (255, 105, 110))
                 self.add_killfeed(f"{owner.name}'S DRONE SHOT DOWN")
             else:
@@ -1522,12 +1543,27 @@ class CombatWorld:
                     ag.drone_controller_slot = ag.slot_id
             if ag.drone_active and not ag.power_active("remote_drone"):
                 ag.drone_active = False
+            if self.game_mode == "drones" and not ag.drone_active and ag.drone_rebuild_timer > 0.0:
+                ag.drone_rebuild_timer = max(0.0, ag.drone_rebuild_timer - dt)
+                if ag.drone_rebuild_timer <= 0.0 and ag.alive:
+                    ag.give_power("remote_drone")
+                    ag.power_timers["remote_drone"] = 999.0
+                    ag.drone_active = True
+                    ag.drone_hp = ag.drone_max_hp = 6
+                    ag.drone_x, ag.drone_y = ag.cx, ag.cy - 30.0
+                    ag.drone_controller_slot = ag.slot_id
+                    self.vfx.add_text(ag.drone_x, ag.drone_y - 9, "DRONE REBUILT", (115, 235, 255))
             controller = self.agents.get(ag.drone_controller_slot, ag)
             if ag.drone_active and ag.power_active("remote_drone") and not controller.is_remote:
                 drone_input = local_input if controller.slot_id == self.local_slot else self._build_bot_input(controller, dt)
                 speed = 115.0
-                ag.drone_x = max(8.0, min(room.pixel_w - 8.0, ag.drone_x + ((1 if drone_input.get("right") else 0) - (1 if drone_input.get("left") else 0)) * speed * dt))
-                ag.drone_y = max(8.0, min(room.pixel_h - 8.0, ag.drone_y + ((1 if drone_input.get("down") else 0) - (1 if drone_input.get("up") else 0)) * speed * dt))
+                move_x = (1 if drone_input.get("right") else 0) - (1 if drone_input.get("left") else 0)
+                move_y = (1 if drone_input.get("down") else 0) - (1 if drone_input.get("up") else 0)
+                ag.drone_vx, ag.drone_vy = move_x * speed, move_y * speed
+                ag.drone_x = max(8.0, min(room.pixel_w - 8.0, ag.drone_x + ag.drone_vx * dt))
+                ag.drone_y = max(8.0, min(room.pixel_h - 8.0, ag.drone_y + ag.drone_vy * dt))
+                target_roll = max(-0.48, min(0.48, -move_x * 0.38 + move_y * 0.16))
+                ag.drone_roll += (target_roll - ag.drone_roll) * min(1.0, dt * 8.0)
                 if controller.slot_id == self.local_slot and controller.slot_id != ag.slot_id and drone_input.get("shoot"):
                     if ag.drone_fire_cooldown <= 0:
                         ang = float(drone_input.get("aim_angle", controller.aim_angle))
@@ -1580,6 +1616,27 @@ class CombatWorld:
 
             self._teleport_projectile(p)
 
+            fighter = self.jet_fighter_run
+            if (self.game_mode == "jet_fighter" and fighter and fighter["room"] == p.room_id
+                    and p.team != "hazard" and p.damage > 0
+                    and abs(p.x - fighter["x"]) <= 30.0 and abs(p.y - fighter["y"]) <= 12.0):
+                fighter["hp"] -= max(1, int(p.damage))
+                self.vfx.emit_sparks(p.x, p.y, 3, math.atan2(p.vy, p.vx) + math.pi, 0.8,
+                                     (55, 125), (255, 212, 128))
+                if fighter["hp"] <= 0:
+                    crash_x, crash_y = fighter["x"], fighter["y"]
+                    self.vfx.emit_explosion(crash_x, crash_y, radius=38.0)
+                    self.vfx.add_text(crash_x, crash_y - 12, "INTERCEPTOR DOWN +300", (255, 205, 105))
+                    self.audio.play("explosion", 0.9)
+                    shooter = self.agents.get(p.owner_id)
+                    if shooter and not shooter.is_remote:
+                        shooter.score += 300
+                    self.add_killfeed("JET INTERCEPTOR SHOT DOWN")
+                    self.jet_fighter_run = None
+                    self.next_jet_fighter = self.clock_time + 10.0
+                p.alive = False
+                continue
+
             hit_barrel = False
             for b in room.barrels:
                 if b["alive"] and pygame.Rect(int(b["x"]), int(b["y"]), 13, 16).inflate(2, 2).collidepoint(int(p.x), int(p.y)):
@@ -1618,7 +1675,7 @@ class CombatWorld:
                         self._explode_at(p.room_id, p.x, p.y, 38.0 if p.kind in ("rocket", "seeker", "missile") else 25.0, p.damage, p.owner_id, explosion_kind=p.kind)
                         p.alive = False
                         break
-            elif self._damage_drones_at(p.room_id, p.x, p.y, p.owner_id, p.damage, radius=7.0):
+            elif self._damage_drones_at(p.room_id, p.x, p.y, p.owner_id, p.damage, radius=12.0):
                 p.alive = False
             if not p.alive:
                 continue
@@ -1799,7 +1856,9 @@ class CombatWorld:
         room, (sx, sy) = random.choice(candidates)
         if any(pk["alive"] and pk.get("dynamic") and pk["kind"] == kind for r in self.rooms.values() for pk in r.pickups):
             return
-        room.pickups.append({"kind": kind, "sub": "", "x": max(18, min(room.pixel_w - 30, int(sx))), "y": max(18, min(room.pixel_h - 32, int(sy - 6))), "respawn": False, "alive": True, "timer": 0.0, "bob": random.uniform(0, 6.2), "dynamic": True})
+        pickup = {"kind": kind, "sub": "", "x": max(18, min(room.pixel_w - 30, int(sx))), "y": max(18, min(room.pixel_h - 32, int(sy - 6))), "respawn": False, "alive": True, "timer": 0.0, "bob": random.uniform(0, 6.2), "dynamic": True}
+        self._snap_pickup_to_surface(room, pickup)
+        room.pickups.append(pickup)
 
     def _update_side_items(self, dt):
         if self.clock_time >= self.next_medkit_spawn:
@@ -1933,7 +1992,80 @@ class CombatWorld:
                 room = self.rooms[room_id]
                 phase = int(self.clock_time // 18)
                 x = 24 + ((phase * 107 + room_id * 53) % max(1, room.pixel_w - 48))
-                self.jet_warning = {"room": room_id, "x": float(x), "timer": 2.2}
+                direction = 1 if phase % 2 == 0 else -1
+                self.jet_warning = {"room": room_id, "x": float(x), "timer": 2.2, "direction": direction}
+            return
+
+        if self.game_mode == "jet_fighter":
+            self._update_jet_fighter_mode(dt)
+
+    def _update_jet_fighter_mode(self, dt):
+        run = self.jet_fighter_run
+        if run:
+            run["phase"] += dt
+            run["x"] += run["direction"] * run["speed"] * dt
+            run["y"] = run["base_y"] + math.sin(run["phase"] * 4.2) * 4.0
+            run["roll"] = max(-0.55, min(0.55, -math.sin(run["phase"] * 4.2) * 0.30 + run["direction"] * 0.10))
+            run["burst_timer"] -= dt
+            if run["burst_timer"] <= 0.0:
+                target = min(
+                    (agent for agent in self.agents.values() if agent.alive and agent.room_id == run["room"]),
+                    key=lambda agent: math.hypot(agent.cx - run["x"], agent.cy - run["y"]),
+                    default=None,
+                )
+                if target:
+                    angle = math.atan2(target.cy - run["y"], target.cx - run["x"])
+                    for spread in (-0.14, 0.0, 0.14):
+                        shot_angle = angle + spread
+                        self.spawn_projectile(-3, "hazard", run["room"], run["x"], run["y"] + 3,
+                                              math.cos(shot_angle) * 245.0, math.sin(shot_angle) * 245.0,
+                                              2, "bullet", (255, 178, 72))
+                run["burst_timer"] = 0.48
+            room = self.rooms[run["room"]]
+            if run["x"] < -64 or run["x"] > room.pixel_w + 64:
+                self.jet_fighter_run = None
+                self.next_jet_fighter = self.clock_time + 12.0
+            return
+
+        if self.jet_warning:
+            self.jet_warning["timer"] -= dt
+            if self.jet_warning["timer"] <= 0.0:
+                warning = self.jet_warning
+                room = self.rooms[warning["room"]]
+                direction = int(warning.get("direction", 1))
+                self.jet_fighter_run = {
+                    "room": room.id,
+                    "x": -58.0 if direction > 0 else room.pixel_w + 58.0,
+                    "y": float(warning["y"]),
+                    "base_y": float(warning["y"]),
+                    "direction": direction,
+                    "speed": 285.0,
+                    "hp": 8,
+                    "phase": 0.0,
+                    "roll": 0.0,
+                    "burst_timer": 0.45,
+                }
+                self.jet_warning = None
+            return
+
+        if self.clock_time < self.next_jet_fighter:
+            return
+        alive = sorted((agent for agent in self.agents.values() if agent.alive), key=lambda agent: agent.slot_id)
+        if not alive:
+            self.next_jet_fighter = self.clock_time + 2.0
+            return
+        target = alive[int(self.clock_time // 12.0) % len(alive)]
+        room = self.rooms[target.room_id]
+        direction = 1 if target.cx < room.pixel_w * 0.5 else -1
+        flight_y = max(38.0, min(room.pixel_h - 48.0, target.cy - 66.0))
+        self.jet_warning = {
+            "room": target.room_id,
+            "x": float(target.cx),
+            "y": float(flight_y),
+            "timer": 1.65,
+            "direction": direction,
+        }
+        self.next_jet_fighter = self.clock_time + 12.0
 
     def draw(self, surf, render_alpha=1.0):
         """Interpolate presentation between fixed updates without altering simulation state."""
@@ -2009,7 +2141,7 @@ class CombatWorld:
         for pk in room.pickups:
             if not pk["alive"]:
                 continue
-            bob_y = int(math.sin(pk["bob"]) * 2.0)
+            bob_y = int(math.sin(pk["bob"]) * 0.5)
             px = int(pk["x"] - cx)
             py = int(pk["y"] - cy + bob_y)
             spr = self.assets.pickups.get(pk["kind"], self.assets.pickups["weapon"])
@@ -2152,14 +2284,39 @@ class CombatWorld:
                 self.assets.draw_text(surf, "SITE", bx, by - 12, (255, 130, 130), size="sm", center=True)
 
         if self.game_mode == "jet_bombing" and self.jet_warning and self.jet_warning["room"] == room.id:
-            jx = int(self.jet_warning["x"] - cx)
+            direction = int(self.jet_warning.get("direction", 1))
             progress = 1.0 - max(0.0, self.jet_warning["timer"]) / 2.2
-            jy = int(-8 + progress * 35 - cy)
-            for layer in range(4):
-                yy = jy - layer
-                pygame.draw.polygon(surf, (32 + layer * 12, 40 + layer * 15, 62 + layer * 18), [(jx - 16, yy + 3), (jx - 6, yy), (jx + 12, yy + 1), (jx + 18, yy + 3), (jx + 4, yy + 5)])
-            pygame.draw.polygon(surf, (195, 210, 236), [(jx - 13, jy + 2), (jx - 5, jy), (jx + 10, jy + 1), (jx + 15, jy + 3), (jx + 2, jy + 4)])
-            pygame.draw.line(surf, (255, 80, 84), (jx, 26), (jx, INTERNAL_H - 33), 1)
+            plane_x = self.jet_warning["x"] + direction * (-112.0 + progress * 224.0)
+            plane_y = 48.0 + math.sin(self.clock_time * 5.0) * 2.0
+            draw_sprite_stack_vehicle(
+                surf, "jet", (plane_x - cx, plane_y - cy),
+                roll=math.sin(self.clock_time * 3.2) * 0.18,
+                facing=direction, phase=self.clock_time,
+            )
+            target_x = int(self.jet_warning["x"] - cx)
+            pygame.draw.line(surf, (55, 19, 31), (target_x, int(plane_y - cy + 8)), (target_x, INTERNAL_H - 33), 3)
+            pygame.draw.line(surf, (255, 81, 86), (target_x, int(plane_y - cy + 8)), (target_x, INTERNAL_H - 33), 1)
+
+        if self.game_mode == "jet_fighter":
+            fighter = self.jet_fighter_run
+            if fighter and fighter["room"] == room.id:
+                plane_center = (fighter["x"] - cx, fighter["y"] - cy)
+                draw_sprite_stack_vehicle(
+                    surf, "jet", plane_center, roll=fighter["roll"],
+                    facing=fighter["direction"], phase=fighter["phase"],
+                )
+                engine_x = int(fighter["x"] - cx - fighter["direction"] * 31)
+                engine_y = int(fighter["y"] - cy)
+                pygame.draw.line(surf, (255, 110, 58), (engine_x, engine_y), (engine_x - fighter["direction"] * 10, engine_y), 2)
+                self.assets.draw_text(surf, f"JET {fighter['hp']}/8", int(fighter["x"] - cx), int(fighter["y"] - cy - 17), (255, 211, 125), size="sm", center=True)
+            elif self.jet_warning and self.jet_warning["room"] == room.id:
+                lane_y = int(self.jet_warning["y"] - cy)
+                for sx in range(16, INTERNAL_W - 16, 12):
+                    pygame.draw.line(surf, (255, 86, 82), (sx, lane_y), (sx + 5, lane_y), 1)
+                edge_x = 8 if self.jet_warning.get("direction", 1) > 0 else INTERNAL_W - 8
+                arrow = [(edge_x, lane_y), (edge_x - 7 if edge_x > INTERNAL_W // 2 else edge_x + 7, lane_y - 4),
+                         (edge_x - 7 if edge_x > INTERNAL_W // 2 else edge_x + 7, lane_y + 4)]
+                pygame.draw.polygon(surf, (255, 125, 87), arrow)
 
         if self.game_mode == "pass_bomb" and self.pass_bomb_holder == la.slot_id:
             pygame.draw.circle(surf, (255, 70, 75), (int(la.cx - cx), int(la.y - cy - 5)), 4)
@@ -2317,6 +2474,17 @@ class CombatWorld:
             self.assets.draw_text(surf, f"BOMB: {holder.name if holder else 'IN FLIGHT'} {max(0, self.pass_bomb_timer):.1f}s", INTERNAL_W // 2, 42, (255, 120, 110), size="sm", center=True)
         elif self.mode == "multiplayer" and self.game_mode == "jet_bombing" and self.jet_warning:
             self.assets.draw_text(surf, f"BOMBING RUN IN {self.jet_warning['timer']:.1f}s - MOVE!", INTERNAL_W // 2, 42, (255, 120, 100), size="sm", center=True)
+        elif self.mode == "multiplayer" and self.game_mode == "drones":
+            drone_state = "REBUILDING" if la.drone_rebuild_timer > 0 else (f"{la.drone_hp} HP" if la.drone_active else "DOWN")
+            self.assets.draw_text(surf, f"DRONE {drone_state} | SHOOT: FIRE  HIJACK: {self.settings.key_name('door')}", INTERNAL_W // 2, 42, (129, 226, 255), size="sm", center=True)
+        elif self.mode == "multiplayer" and self.game_mode == "jet_fighter":
+            if self.jet_fighter_run:
+                msg = f"INTERCEPTOR {self.jet_fighter_run['hp']}/8 HP | SHOOT IT DOWN +300"
+            elif self.jet_warning:
+                msg = f"STRAFE IN {self.jet_warning['timer']:.1f}s — LEAVE THE MARKED LANE"
+            else:
+                msg = "INTERCEPTOR SWEEP INBOUND"
+            self.assets.draw_text(surf, msg, INTERNAL_W // 2, 42, (255, 190, 110), size="sm", center=True)
 
         # Top-Center Mini Militia Match Timer & Mode Pill (Multiplayer)
         if self.mode == "multiplayer":

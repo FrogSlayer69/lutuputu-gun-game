@@ -1024,6 +1024,7 @@ class RoomNetworkManager:
                     "dx": round(ag.drone_x, 1),
                     "dy": round(ag.drone_y, 1),
                     "dh": int(ag.drone_hp),
+                    "rll": round(ag.drone_roll, 2),
                     "dc": int(ag.drone_controller_slot),
                     "dr": round(ag.drone_hijack_timer, 2),
                     "rt": round(ag.respawn_timer, 2),
@@ -1043,7 +1044,7 @@ class RoomNetworkManager:
                 })
             for owner in world.agents.values():
                 if owner.drone_active and owner.slot_id != self.my_slot and owner.drone_controller_slot == self.my_slot:
-                    self.send_packet({"t": "drone_state", "owner": owner.slot_id, "room": owner.room_id, "x": round(owner.drone_x, 1), "y": round(owner.drone_y, 1), "hp": owner.drone_hp, "controller": self.my_slot, "timer": round(owner.drone_hijack_timer, 2)})
+                    self.send_packet({"t": "drone_state", "owner": owner.slot_id, "room": owner.room_id, "x": round(owner.drone_x, 1), "y": round(owner.drone_y, 1), "roll": round(owner.drone_roll, 2), "hp": owner.drone_hp, "controller": self.my_slot, "timer": round(owner.drone_hijack_timer, 2)})
 
         for pkt in self._poll_raw():
             if self._handle_ping_pkt(pkt):
@@ -1105,6 +1106,7 @@ class RoomNetworkManager:
                         ag.drone_x = float(st.get("dx", ag.drone_x))
                         ag.drone_y = float(st.get("dy", ag.drone_y))
                     ag.drone_hp = int(st.get("dh", ag.drone_hp))
+                    ag.drone_roll = max(-0.75, min(0.75, float(st.get("rll", ag.drone_roll))))
                     ag.respawn_timer = max(0.0, float(st.get("rt", ag.respawn_timer)))
                     ag.grenades = max(0, int(st.get("gn", ag.grenades)))
                     ag.mine_charges = max(0, int(st.get("mn", ag.mine_charges)))
@@ -1198,6 +1200,7 @@ class RoomNetworkManager:
                     owner.drone_hijack_timer = max(0.0, float(pkt.get("timer", 0.0)))
                     owner.drone_x = float(pkt.get("x", owner.drone_x))
                     owner.drone_y = float(pkt.get("y", owner.drone_y))
+                    owner.drone_roll = max(-0.75, min(0.75, float(pkt.get("roll", owner.drone_roll))))
                     owner.drone_hp = max(0, int(pkt.get("hp", owner.drone_hp)))
             elif pt == "door":
                 slot = int(pkt["slot"])

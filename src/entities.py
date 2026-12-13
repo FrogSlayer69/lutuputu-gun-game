@@ -17,6 +17,7 @@ from src.config import (
     PLAYER_CHARACTERS,
 )
 from src.vfx import GhostTrail, Shockwave, PixelParticle
+from src.vehicles import draw_sprite_stack_vehicle
 
 
 def _surface_mask(cache, surface):
@@ -374,6 +375,11 @@ class Agent:
         self.drone_x = self.x
         self.drone_y = self.y - 20
         self.drone_hp = 0
+        self.drone_max_hp = 5
+        self.drone_vx = 0.0
+        self.drone_vy = 0.0
+        self.drone_roll = 0.0
+        self.drone_rebuild_timer = 0.0
         self.drone_controller_slot = slot_id
         self.drone_hijack_timer = 0.0
         self.drone_fire_cooldown = 0.0
@@ -418,6 +424,16 @@ class Agent:
             self.give_power("stealth_camo")
             self.give_power("chrono_slow")
             self.give_power("emp_blast")
+        elif game_mode == "drones":
+            self.give_power("remote_drone")
+            self.power_timers["remote_drone"] = 999.0
+            self.drone_active = True
+            self.drone_max_hp = 6
+            self.drone_hp = self.drone_max_hp
+            self.drone_x, self.drone_y = self.cx, self.cy - 30.0
+            self.drone_vx = self.drone_vy = self.drone_roll = 0.0
+            self.drone_rebuild_timer = 0.0
+            self.drone_controller_slot = self.slot_id
         else:
             if "carbine" not in self.weapons or self.weapons.get("carbine", 0) < 80:
                 self.weapons["carbine"] = 140
@@ -686,7 +702,9 @@ class Agent:
         elif pid == "remote_drone":
             self.drone_active = True
             self.drone_x, self.drone_y = self.cx, self.cy - 28
-            self.drone_hp = 5
+            self.drone_hp = self.drone_max_hp = 5
+            self.drone_vx = self.drone_vy = self.drone_roll = 0.0
+            self.drone_rebuild_timer = 0.0
             self.drone_controller_slot = self.slot_id
             self.drone_hijack_timer = 0.0
             world.audio.play("powerup")
@@ -704,6 +722,9 @@ class Agent:
         pack = assets.get_agent_frames(self.char_idx)
         side_key = "r" if self.facing >= 0 else "l"
         bank = pack[("flash_" + side_key) if self.hit_flash_timer > 0 else side_key]
+        if self.climbing:
+            idx = int(self.anim_timer * 5.0) % len(bank["climb"])
+            return bank["climb"][idx], "climb", idx
         if self.crawling:
             idx = int(self.anim_timer * 8) % len(bank["crawl"]) if abs(self.vx) > 6 else 0
             return bank["crawl"][idx], "crawl", idx
@@ -1040,7 +1061,7 @@ class Agent:
         rope = min(room_ropes, key=lambda r: abs(float(r["x"]) - self.cx), default=None)
         near_rope = bool(rope and abs(float(rope["x"]) - self.cx) <= 10.0 and float(rope["y1"]) - 10 <= self.cy <= float(rope["y2"]) + 10)
         boost_requested = bool(inp.get("jetpack") and (self.jetpack_fuel > 1.0 or self.jetpack_overboost > 0))
-        self.climbing = bool(near_rope and (inp.get("up") or inp.get("down")) and not boost_requested)
+        self.climbing = bool(near_rope and not self.crawling and (inp.get("up") or inp.get("down")) and not boost_requested)
 
         max_spd = 132.0 if not self.is_bot else 96.0
         if self.crawling:
@@ -1144,7 +1165,9 @@ class Agent:
         if inp.get("shoot"):
             self.fire_weapon(world, aim_override=inp.get("bot_fire_angle"))
 
-        if self.run_intent and self.on_ground and abs(self.vx) > 8.0:
+        if self.climbing:
+            self.anim_timer += dt * (5.5 if abs(self.vy) > 4.0 else 1.2)
+        elif self.run_intent and self.on_ground and abs(self.vx) > 8.0:
             # Stride speed follows real ground speed; nothing animates while standing still.
             self.anim_timer += dt * (abs(self.vx) / 132.0) * (1.45 if not self.crawling else 0.95)
         elif not self.run_intent or not self.on_ground:
@@ -1322,9 +1345,17 @@ class Agent:
             assets.draw_text(surf, self.chat_text, int(self.cx - cam_x), int(self.y - cam_y - 20), (255, 240, 150), size="sm", center=True)
         if self.drone_active and self.power_active("remote_drone"):
             dx, dy = int(self.drone_x - cam_x), int(self.drone_y - cam_y)
-            for layer in range(3):
-                pygame.draw.rect(surf, (35 + layer * 12, 60 + layer * 18, 82 + layer * 22), (dx - 7 + layer * 2, dy - 4 - layer, 14 - layer * 4, 8 + layer * 2))
-            pygame.draw.rect(surf, (105, 225, 255), (dx - 4, dy - 2, 8, 4))
+            owner_x, owner_y = int(self.cx - cam_x), int(self.cy - cam_y - 4)
+            pygame.draw.line(surf, (17, 29, 42), (owner_x, owner_y), (dx, dy), 2)
+            pygame.draw.line(surf, (78, 168, 194), (owner_x, owner_y), (dx, dy), 1)
+            draw_sprite_stack_vehicle(
+                surf, "drone", (dx, dy), roll=self.drone_roll,
+                facing=self.facing, phase=self.idle_timer,
+                tint=(93, 173, 203) if self.drone_controller_slot == self.slot_id else (198, 142, 241),
+            )
+            frac = max(0.0, min(1.0, self.drone_hp / max(1, self.drone_max_hp)))
+            pygame.draw.arc(surf, (18, 26, 38), (dx - 15, dy - 12, 30, 22), -math.pi * 0.85, math.pi * 0.85, 2)
+            pygame.draw.arc(surf, (86, 230, 255), (dx - 15, dy - 12, 30, 22), -math.pi * 0.85, -math.pi * 0.85 + frac * math.pi * 1.7, 2)
 
 
 class Enemy:

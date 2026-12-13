@@ -22,7 +22,7 @@ python -m pygbag --build --width 960 --height 540 --ume_block 0 --template custo
 
 - Nine original weapons remain available, including RPG-7, railgun and plasma launcher. New gravity, portal, katana, sniper, arc-bomb, guided rocket, laser, net and fireworks weapons are additions.
 - Grenades, mines, default dash, pickup invisibility, directional umbrella shields, climbable ropes, extra doors, destructible hide boxes, and variable-time health/grenade spawns.
-- Multiplayer modes: Deathmatch, Brawl, Sniper, Heavy, Spy, contested team Hack, Doors, Jet Bombing, Dismantle Bombs, Pass Bomb and Drones.
+- Multiplayer modes: Deathmatch, Brawl, Sniper, Heavy, Spy, contested team Hack, Doors, Jet Bombing, Jet Fighter, Dismantle Bombs, Pass Bomb and Drone Assault.
 - Sprite-mask character hits, fixed-step movement, interpolated remote-player movement, multi-touch mobile controls, player chat and preset stickers.
 - Agent HQ offers a 100-item cosmetic catalog, currency, rating/ranks, leaderboards, tournaments, friends, global chat and news. Browser builds use Cloudflare D1; desktop builds keep settings and purchases locally.
 - Cloudflare D1 migration: [`cloudflare/migrations/0001_init.sql`](cloudflare/migrations/0001_init.sql). The email-code admin page is served at `/admin`; configure `ADMIN_EMAIL`, `ADMIN_FROM`, `ADMIN_SESSION_SECRET` and `RESEND_API_KEY` as Worker secrets to enable login and email delivery.

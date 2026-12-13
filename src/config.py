@@ -73,9 +73,10 @@ MP_GAME_MODES = [
     {"id": "hack", "name": "CONTESTED HACK", "desc": "Hold the contested node to claim it for your team!"},
     {"id": "doors", "name": "DOORS ARENA", "desc": "Classic combat across a map with extra room links."},
     {"id": "jet_bombing", "name": "JET BOMBING", "desc": "Read the warning zone and dodge the bombing runs!"},
+    {"id": "jet_fighter", "name": "JET FIGHTER", "desc": "Dodge a strafing interceptor or shoot it down for bonus score!"},
     {"id": "dismantle_bombs", "name": "DISMANTLE BOMBS", "desc": "Plant at the enemy base; the defender must defuse!"},
     {"id": "pass_bomb", "name": "PASS THE BOMB", "desc": "Tag an opponent with the live bomb before it blows!"},
-    {"id": "drones", "name": "DRONE ASSAULT", "desc": "Deploy remote attack drones; opponents can shoot them down."},
+    {"id": "drones", "name": "DRONE ASSAULT", "desc": "Pilot a vulnerable support drone; hijack or rebuild it after a shootdown."},
 ]
 MP_MODE_BY_ID = {m["id"]: m for m in MP_GAME_MODES}
 MP_DURATION_OPTIONS = [60, 120, 210, 300, 480]  # 1:00, 2:00, 3:30, 5:00, 8:00
