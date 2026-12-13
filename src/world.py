@@ -2057,8 +2057,8 @@ class CombatWorld:
 
         for drop in self.cosmetic_drops:
             if drop["room"] == room.id:
-                pygame.draw.rect(surf, (18, 20, 28), (int(drop["x"] - cx), int(drop["y"] - cy), 7, 5))
-                pygame.draw.rect(surf, drop["color"], (int(drop["x"] - cx) + 1, int(drop["y"] - cy) + 1, 5, 3))
+                icon = self.assets.get_cosmetic_icon(drop["id"])
+                surf.blit(icon, (int(drop["x"] - cx - icon.get_width() // 2), int(drop["y"] - cy - icon.get_height() // 2)))
 
         if self.game_mode == "hack" and self.mode == "multiplayer":
             rid, x, y = self.hack_node
@@ -2269,32 +2269,36 @@ class CombatWorld:
         ammo = la.weapons.get(wid, -1)
         ammo_txt = "INF" if ammo == -1 else str(ammo)
         surf.blit(self.assets.guns[wid], (8, INTERNAL_H - 20))
-        self.assets.draw_text(surf, f"{wspec['short']}: {ammo_txt}", 30, INTERNAL_H - 23, wspec["color"], size="sm")
+        self.assets.draw_text(surf, f"{wspec['short'][:7]}:{ammo_txt}", 30, INTERNAL_H - 23, wspec["color"], size="sm")
         self.assets.draw_text(surf, f"[{self.settings.key_name('next_gun')}] SWITCH", 30, INTERNAL_H - 13, PALETTE["muted"], size="sm")
 
         pid = la.current_power_id
         pspec = POWER_BY_ID[pid]
         cd = la.power_cooldowns.get(pid, 0.0)
         act = la.power_timers.get(pid, 0.0)
-        px = 114
-        self.assets.draw_text(surf, f"PWR: {pspec['short']}", px, INTERNAL_H - 23, pspec["color"], size="sm")
+        pygame.draw.line(surf, PALETTE["ui_border"], (112, INTERNAL_H - 26), (112, INTERNAL_H - 6), 1)
+        px = 118
+        self.assets.draw_text(surf, f"PWR: {pspec['short'][:8]}", px, INTERNAL_H - 23, pspec["color"], size="sm")
         if act > 0:
             pstat, pcol = f"ON {act:.1f}s", PALETTE["ui_green"]
         elif cd > 0:
             pstat, pcol = f"WAIT {cd:.1f}s", PALETTE["ui_red"]
         else:
-            pstat, pcol = f"[{self.settings.key_name('power')}]USE [{self.settings.key_name('cycle_power')}]NEXT", PALETTE["white"]
+            pstat, pcol = "READY", PALETTE["white"]
         self.assets.draw_text(surf, pstat, px, INTERNAL_H - 13, pcol, size="sm")
 
         # Top-Right Multi-Room Radar
         rids = sorted(self.rooms.keys())
-        radar_w = max(96, len(rids) * 24 + 14)
+        radar_w = min(164, max(96, min(6, len(rids)) * 23 + 16))
         rx = INTERNAL_W - radar_w - 4
         pygame.draw.rect(surf, (12, 15, 26), (rx, 4, radar_w, 33), border_radius=3)
         pygame.draw.rect(surf, PALETTE["ui_border"], (rx, 4, radar_w, 33), 1, border_radius=3)
         self.assets.draw_text(surf, room.name[:16], rx + 5, 7, PALETTE["ui_accent"], size="sm")
 
-        for idx, rid in enumerate(rids):
+        radar_rooms = rids[:6]
+        if la.room_id in rids and la.room_id not in radar_rooms:
+            radar_rooms[-1] = la.room_id
+        for idx, rid in enumerate(radar_rooms):
             nx, ny = rx + 8 + idx * 23, 20
             is_here = (rid == la.room_id)
             pygame.draw.rect(surf, (25, 58, 74) if is_here else (24, 28, 42), (nx, ny, 18, 12), border_radius=2)

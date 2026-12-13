@@ -253,10 +253,13 @@ class MobileTouchController:
             except Exception:
                 pass
 
-    def feed_pygame_finger_event(self, ev):
+    def feed_pygame_finger_event(self, ev, normalized_to_canvas=None):
         if ev.type in (pygame.FINGERDOWN, pygame.FINGERMOTION):
             self._hw_mobile = True
-            self.pg_fingers[ev.finger_id] = (ev.x * INTERNAL_W, ev.y * INTERNAL_H)
+            if normalized_to_canvas:
+                self.pg_fingers[ev.finger_id] = normalized_to_canvas((ev.x, ev.y))
+            else:
+                self.pg_fingers[ev.finger_id] = (ev.x * INTERNAL_W, ev.y * INTERNAL_H)
         elif ev.type == pygame.FINGERUP:
             self.pg_fingers.pop(ev.finger_id, None)
 
@@ -274,7 +277,7 @@ class MobileTouchController:
                 pass
         return self._hw_mobile
 
-    def _poll_points(self, mx, my, mouse_down):
+    def _poll_points(self, mx, my, mouse_down, normalized_to_canvas=None):
         pts = {}
         if IS_WEB:
             try:
@@ -282,7 +285,8 @@ class MobileTouchController:
                 raw = platform.window.LutuPlatform.getTouchesJson()
                 if raw and raw != "[]":
                     for fid, nx, ny in json.loads(raw):
-                        pts[f"t_{fid}"] = (float(nx) * INTERNAL_W, float(ny) * INTERNAL_H)
+                        point = normalized_to_canvas((nx, ny)) if normalized_to_canvas else (float(nx) * INTERNAL_W, float(ny) * INTERNAL_H)
+                        pts[f"t_{fid}"] = point
             except Exception:
                 pass
         for fid, pos in self.pg_fingers.items():
@@ -297,7 +301,7 @@ class MobileTouchController:
         sc = self.settings.mobile_scale
         return float(spec["x"]), float(spec["y"]), max(11.0, float(spec["r"]) * sc)
 
-    def update_gameplay(self, mx, my, mouse_down, world):
+    def update_gameplay(self, mx, my, mouse_down, world, normalized_to_canvas=None):
         """Process multi-touch fingers and return Mini Militia input overrides dictionary."""
         out = {
             "active": False,
@@ -330,7 +334,7 @@ class MobileTouchController:
             return out
 
         out["active"] = True
-        pts = self._poll_points(mx, my, mouse_down)
+        pts = self._poll_points(mx, my, mouse_down, normalized_to_canvas)
         cur_fids = set(pts.keys())
         new_fids = cur_fids - self.prev_fids
         ended_fids = self.prev_fids - cur_fids
@@ -574,7 +578,9 @@ class MobileControlEditor:
 
     def _pointer_pos(self, ev, screen_to_canvas):
         if ev.type in (pygame.FINGERDOWN, pygame.FINGERMOTION, pygame.FINGERUP):
-            return int(ev.x * INTERNAL_W), int(ev.y * INTERNAL_H)
+            surface = pygame.display.get_surface()
+            sw, sh = surface.get_size() if surface else (INTERNAL_W, INTERNAL_H)
+            return screen_to_canvas((ev.x * sw, ev.y * sh))
         if hasattr(ev, "pos"):
             return screen_to_canvas(ev.pos)
         return None

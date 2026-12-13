@@ -66,6 +66,7 @@ class AssetBank:
         self.font_lg = pygame.font.SysFont(font_names, 28, bold=True)
         self.font_xl = pygame.font.SysFont(font_names, 42, bold=True)
         self._text_cache = {}
+        self._text_scale_cache = {}
         self._text_queue = []
 
         self.cc0 = self._load_cc0_atlas()
@@ -80,6 +81,7 @@ class AssetBank:
         self._bg_cache = {}
         self.agent_cache = {}
         self.agent_cosmetic_cache = {}
+        self.cosmetic_icon_cache = {}
         self.enemy_sprites = self._build_enemies()
         self.pickups = self._build_pickups()
         self.mini_people = self._build_mini_people()
@@ -122,6 +124,7 @@ class AssetBank:
         if rendered is None:
             if len(self._text_cache) > 1200:
                 self._text_cache.clear()
+                self._text_scale_cache.clear()
             fnt = {
                 "sm": self.font_sm,
                 "md": self.font_md,
@@ -143,52 +146,68 @@ class AssetBank:
             self._text_cache[key] = rendered
         return rendered
 
-    def flush_text_layer(self, screen_surf, shake_dx=0, shake_dy=0):
-        sw, sh = screen_surf.get_size()
-        sx_scale = sw / float(INTERNAL_W)
-        sy_scale = sh / float(INTERNAL_H)
+    def flush_text_layer(self, screen_surf, shake_dx=0, shake_dy=0, viewport=None):
+        if viewport is None:
+            viewport = pygame.Rect(0, 0, *screen_surf.get_size())
+        sx_scale = viewport.w / float(INTERNAL_W)
+        sy_scale = viewport.h / float(INTERNAL_H)
+        text_scale = min(sx_scale, sy_scale) / 2.0
         for rendered, lx, ly, center, right in self._text_queue:
-            px = int(lx * sx_scale) + shake_dx
-            py = int(ly * sy_scale) + shake_dy
+            image = rendered
+            if abs(text_scale - 1.0) > 0.01:
+                size = (max(1, int(round(rendered.get_width() * text_scale))), max(1, int(round(rendered.get_height() * text_scale))))
+                key = (id(rendered), size)
+                image = self._text_scale_cache.get(key)
+                if image is None:
+                    image = pygame.transform.scale(rendered, size)
+                    self._text_scale_cache[key] = image
+            px = int(viewport.x + lx * sx_scale) + shake_dx
+            py = int(viewport.y + ly * sy_scale) + shake_dy
             if center:
-                px -= rendered.get_width() // 2
-                py -= rendered.get_height() // 2
+                px -= image.get_width() // 2
+                py -= image.get_height() // 2
             elif right:
-                px -= rendered.get_width()
-            screen_surf.blit(rendered, (px, py))
+                px -= image.get_width()
+            screen_surf.blit(image, (px, py))
         self._text_queue.clear()
 
-    def draw_custom_cursor(self, screen_surf, in_gameplay=False, recoil=0.0):
+    def draw_custom_cursor(self, screen_surf, in_gameplay=False, recoil=0.0, viewport=None, cursor_scale=1.0):
         """Draw ultra-visible Neon Lime-Yellow + Cyan Tactical Cursor with dark high-contrast outline."""
         mx, my = pygame.mouse.get_pos()
+        if viewport is not None:
+            mx = int(viewport.x + mx * viewport.w / float(INTERNAL_W))
+            my = int(viewport.y + my * viewport.h / float(INTERNAL_H))
+        sc = max(0.25, float(cursor_scale))
+        mx, my = int(mx), int(my)
         neon = (190, 255, 35)   # High-visibility neon chartreuse-lime (stands out on dark, blue sea, AND green jungle!)
         cyan = (0, 240, 255)
         dark = (6, 8, 14)
 
         if in_gameplay:
-            gap = int(6 + min(10.0, recoil * 2.5))
-            arm = 9
+            gap = int(round((6 + min(10.0, recoil * 2.5)) * sc))
+            arm = max(2, int(round(9 * sc)))
+            line_w = max(1, int(round(3 * sc)))
             # Outer black contrast border
-            pygame.draw.circle(screen_surf, dark, (mx, my), gap + 5, 4)
+            pygame.draw.circle(screen_surf, dark, (mx, my), gap + int(round(5 * sc)), max(1, int(round(4 * sc))))
             for dx1, dy1, dx2, dy2 in (
                 (-gap - arm, 0, -gap + 1, 0),
                 (gap - 1, 0, gap + arm, 0),
                 (0, -gap - arm, 0, -gap + 1),
                 (0, gap - 1, 0, gap + arm),
             ):
-                pygame.draw.line(screen_surf, dark, (mx + dx1, my + dy1), (mx + dx2, my + dy2), 5)
-                pygame.draw.line(screen_surf, neon, (mx + dx1, my + dy1), (mx + dx2, my + dy2), 3)
-            pygame.draw.circle(screen_surf, cyan, (mx, my), gap + 5, 2)
-            pygame.draw.circle(screen_surf, dark, (mx, my), 4)
-            pygame.draw.circle(screen_surf, (255, 80, 95), (mx, my), 2)
+                pygame.draw.line(screen_surf, dark, (mx + dx1, my + dy1), (mx + dx2, my + dy2), line_w + max(1, int(round(2 * sc))) )
+                pygame.draw.line(screen_surf, neon, (mx + dx1, my + dy1), (mx + dx2, my + dy2), line_w)
+            pygame.draw.circle(screen_surf, cyan, (mx, my), gap + int(round(5 * sc)), max(1, int(round(2 * sc))))
+            pygame.draw.circle(screen_surf, dark, (mx, my), max(1, int(round(4 * sc))))
+            pygame.draw.circle(screen_surf, (255, 80, 95), (mx, my), max(1, int(round(2 * sc))))
         else:
             # High-contrast pixel pointer arrow + neon target ring for menus & editor
-            pts = [(mx, my), (mx, my + 20), (mx + 5, my + 15), (mx + 10, my + 23), (mx + 14, my + 21), (mx + 9, my + 13), (mx + 16, my + 13)]
+            pts = [(mx, my), (mx, my + int(round(20 * sc))), (mx + int(round(5 * sc)), my + int(round(15 * sc))), (mx + int(round(10 * sc)), my + int(round(23 * sc))), (mx + int(round(14 * sc)), my + int(round(21 * sc))), (mx + int(round(9 * sc)), my + int(round(13 * sc))), (mx + int(round(16 * sc)), my + int(round(13 * sc)))]
             pygame.draw.polygon(screen_surf, dark, pts, 0)
-            pygame.draw.polygon(screen_surf, dark, pts, 4)
+            pygame.draw.polygon(screen_surf, dark, pts, max(1, int(round(4 * sc))))
             pygame.draw.polygon(screen_surf, neon, pts, 0)
-            pygame.draw.polygon(screen_surf, dark, pts, 2)
-            pygame.draw.circle(screen_surf, cyan, (mx + 2, my + 2), 3)
+            pygame.draw.polygon(screen_surf, dark, pts, max(1, int(round(2 * sc))))
+            pygame.draw.circle(screen_surf, cyan, (mx + int(round(2 * sc)), my + int(round(2 * sc))), max(1, int(round(3 * sc))))
 
     # -------------------------------------------------------------------------
     # Weapon, Tile, Shield, Heart & CC0 Builders
@@ -605,6 +624,125 @@ class AssetBank:
         item = COSMETIC_BY_ID.get(str(cosmetic_id))
         return tuple(item["color"]) if item else (205, 215, 235)
 
+    def get_cosmetic_icon(self, cosmetic_id):
+        """Return a deterministic pixel icon for each cosmetic instead of a color swatch."""
+        cosmetic_id = str(cosmetic_id)
+        cached = self.cosmetic_icon_cache.get(cosmetic_id)
+        if cached is not None:
+            return cached
+        item = COSMETIC_BY_ID.get(cosmetic_id)
+        if item is None:
+            return self._build_cosmetic_icon("hat", (140, 155, 185), 0)
+
+        slot = item["slot"]
+        style = int(cosmetic_id.rsplit("_", 1)[-1]) % 5
+        color = tuple(item["color"])
+        light = tuple(min(255, c + 65) for c in color)
+        dark = tuple(max(0, c // 3) for c in color)
+        icon = self._build_cosmetic_icon(slot, color, style, light, dark)
+        self.cosmetic_icon_cache[cosmetic_id] = icon
+        return icon
+
+    @staticmethod
+    def _build_cosmetic_icon(slot, color, style, light=None, dark=None):
+        light = light or tuple(min(255, c + 65) for c in color)
+        dark = dark or tuple(max(0, c // 3) for c in color)
+        ink = (12, 16, 27)
+        icon = pygame.Surface((24, 24), pygame.SRCALPHA)
+        if slot == "hat":
+            if style == 0:  # recon cap
+                pygame.draw.rect(icon, ink, (4, 11, 17, 5))
+                pygame.draw.rect(icon, color, (7, 6, 12, 6))
+                pygame.draw.rect(icon, light, (9, 7, 8, 2))
+            elif style == 1:  # stealth hood
+                pygame.draw.rect(icon, ink, (4, 5, 16, 14))
+                pygame.draw.rect(icon, color, (6, 4, 12, 13))
+                pygame.draw.rect(icon, ink, (8, 10, 9, 3))
+                pygame.draw.rect(icon, light, (7, 6, 10, 2))
+            elif style == 2:  # pilot visor
+                pygame.draw.rect(icon, ink, (3, 8, 18, 9))
+                pygame.draw.rect(icon, color, (5, 6, 14, 5))
+                pygame.draw.rect(icon, light, (5, 11, 14, 3))
+                pygame.draw.line(icon, (230, 250, 255), (7, 12), (16, 12), 1)
+            elif style == 3:  # crown
+                pygame.draw.rect(icon, ink, (4, 10, 17, 8))
+                pygame.draw.rect(icon, color, (6, 8, 13, 7))
+                for x in (6, 10, 14, 18):
+                    pygame.draw.polygon(icon, light, [(x, 9), (x + 2, 3 + (x % 3)), (x + 4, 9)])
+                pygame.draw.rect(icon, light, (7, 12, 11, 2))
+            else:  # jungle leaf
+                pygame.draw.line(icon, ink, (4, 15), (20, 7), 5)
+                pygame.draw.line(icon, color, (5, 14), (19, 7), 3)
+                pygame.draw.line(icon, light, (7, 13), (15, 9), 1)
+                pygame.draw.line(icon, color, (9, 14), (7, 8), 2)
+                pygame.draw.line(icon, color, (14, 11), (14, 5), 2)
+        elif slot == "clothing":
+            pygame.draw.polygon(icon, ink, [(7, 4), (10, 6), (14, 6), (17, 4), (22, 9), (19, 13), (18, 21), (5, 21), (4, 13), (2, 9)])
+            pygame.draw.polygon(icon, color, [(8, 6), (11, 7), (13, 7), (16, 6), (20, 10), (17, 12), (17, 19), (7, 19), (7, 12), (4, 10)])
+            if style == 0:  # field jacket
+                pygame.draw.line(icon, light, (12, 8), (12, 18), 2)
+                pygame.draw.rect(icon, dark, (8, 13, 3, 3))
+                pygame.draw.rect(icon, light, (9, 14, 1, 1))
+            elif style == 1:  # neon suit
+                pygame.draw.line(icon, light, (8, 9), (16, 17), 2)
+                pygame.draw.line(icon, light, (16, 9), (8, 17), 2)
+            elif style == 2:  # desert vest
+                pygame.draw.polygon(icon, dark, [(8, 8), (11, 9), (12, 17), (8, 16)])
+                pygame.draw.polygon(icon, dark, [(16, 8), (13, 9), (12, 17), (16, 16)])
+                pygame.draw.rect(icon, light, (8, 13, 3, 2))
+                pygame.draw.rect(icon, light, (13, 13, 3, 2))
+            elif style == 3:  # arctic coat
+                pygame.draw.rect(icon, light, (8, 7, 8, 3))
+                pygame.draw.line(icon, light, (12, 10), (12, 18), 1)
+                pygame.draw.rect(icon, dark, (8, 14, 3, 3))
+            else:  # spy tux
+                pygame.draw.polygon(icon, (236, 240, 248), [(9, 8), (12, 11), (10, 16), (7, 10)])
+                pygame.draw.polygon(icon, (236, 240, 248), [(15, 8), (12, 11), (14, 16), (17, 10)])
+                pygame.draw.line(icon, light, (12, 9), (12, 18), 1)
+        elif slot == "boots":
+            for x in (3, 13):
+                pygame.draw.rect(icon, ink, (x, 6, 7, 12))
+                pygame.draw.rect(icon, color, (x + 1, 7, 5, 9))
+                pygame.draw.rect(icon, dark, (x - 1, 15, 9, 4))
+                pygame.draw.rect(icon, light, (x + 2, 8, 2, 4))
+            if style == 1:  # heavy treads
+                for x in (3, 7, 13, 17):
+                    pygame.draw.line(icon, light, (x, 16), (x, 18), 1)
+            elif style == 2:  # sky boots
+                pygame.draw.line(icon, (80, 225, 255), (5, 19), (5, 22), 2)
+                pygame.draw.line(icon, (80, 225, 255), (15, 19), (15, 22), 2)
+            elif style == 3:  # jungle shoes
+                pygame.draw.line(icon, light, (4, 11), (9, 15), 1)
+                pygame.draw.line(icon, light, (14, 11), (19, 15), 1)
+            elif style == 4:  # chrome greaves
+                pygame.draw.line(icon, (235, 247, 255), (5, 8), (5, 14), 1)
+                pygame.draw.line(icon, (235, 247, 255), (15, 8), (15, 14), 1)
+        else:  # glasses
+            if style == 3:  # round lenses
+                pygame.draw.circle(icon, ink, (8, 12), 6, 2)
+                pygame.draw.circle(icon, ink, (17, 12), 6, 2)
+                pygame.draw.circle(icon, color, (8, 12), 4, 1)
+                pygame.draw.circle(icon, color, (17, 12), 4, 1)
+            else:
+                pygame.draw.rect(icon, ink, (2, 8, 10, 9), border_radius=2)
+                pygame.draw.rect(icon, ink, (13, 8, 10, 9), border_radius=2)
+                pygame.draw.rect(icon, color, (4, 10, 6, 4))
+                pygame.draw.rect(icon, color, (15, 10, 6, 4))
+                pygame.draw.line(icon, ink, (11, 11), (14, 11), 2)
+                pygame.draw.line(icon, light, (5, 10), (8, 10), 1)
+                pygame.draw.line(icon, light, (16, 10), (19, 10), 1)
+                if style == 1:  # pixel shades
+                    pygame.draw.rect(icon, light, (5, 11, 4, 2))
+                    pygame.draw.rect(icon, light, (16, 11, 4, 2))
+                elif style == 2:  # target visor
+                    pygame.draw.line(icon, (255, 70, 90), (5, 12), (9, 12), 1)
+                    pygame.draw.line(icon, (255, 70, 90), (16, 12), (20, 12), 1)
+                elif style == 4:  # prism goggles
+                    pygame.draw.line(icon, (80, 240, 255), (5, 13), (9, 10), 1)
+                    pygame.draw.line(icon, (255, 100, 210), (16, 10), (20, 13), 1)
+        icon.set_at((1, 22), (0, 0, 0, 0))
+        return icon
+
     def compose_agent_cosmetics(self, sprite, char_idx, pose, frame, cosmetics, facing=1):
         """Apply tiny pixel-art accessories against the sprite's actual pose anchors.
 
@@ -658,33 +796,74 @@ class AssetBank:
         overlay = pygame.Surface(result.get_size(), pygame.SRCALPHA)
         if "hat" in cosmetic_by_slot:
             col = self.cosmetic_color(cosmetic_by_slot["hat"])
+            style = int(cosmetic_by_slot["hat"].rsplit("_", 1)[-1]) % 5
             brim = (15, 18, 27)
-            pygame.draw.rect(overlay, brim, (hx - 1, hy, 8, 2))
-            pygame.draw.rect(overlay, col, (hx, hy - 1, 6, 2))
-            pygame.draw.line(overlay, tuple(min(255, c + 45) for c in col), (hx + 1, hy - 1), (hx + 4, hy - 1))
+            if style == 0:
+                pygame.draw.rect(overlay, brim, (hx - 1, hy, 8, 1))
+                pygame.draw.rect(overlay, col, (hx, hy - 1, 6, 1))
+                overlay.set_at((hx + 2, hy - 1), (*tuple(min(255, c + 55) for c in col), 255))
+            elif style == 1:
+                pygame.draw.rect(overlay, col, (hx - 1, hy, 8, 4))
+                pygame.draw.rect(overlay, brim, (hx + 1, hy + 2, 5, 1))
+            elif style == 2:
+                pygame.draw.rect(overlay, brim, (hx - 1, hy + 1, 8, 3))
+                pygame.draw.rect(overlay, col, (hx, hy - 1, 6, 2))
+                pygame.draw.line(overlay, (90, 235, 255), (hx + 1, hy + 3), (hx + 5, hy + 3), 1)
+            elif style == 3:
+                pygame.draw.rect(overlay, col, (hx, hy - 1, 6, 3))
+                for px in (hx, hx + 2, hx + 4):
+                    overlay.set_at((px, hy - 1), (*tuple(min(255, c + 70) for c in col), 255))
+            else:
+                pygame.draw.line(overlay, col, (hx - 1, hy + 2), (hx + 6, hy - 1), 2)
+                pygame.draw.line(overlay, tuple(min(255, c + 55) for c in col), (hx, hy + 1), (hx + 4, hy - 1), 1)
 
         if "glasses" in cosmetic_by_slot:
             col = self.cosmetic_color(cosmetic_by_slot["glasses"])
-            pygame.draw.rect(overlay, (15, 18, 27), (hx + 1, hy + 2, 5, 2))
-            overlay.set_at((hx + 2, hy + 2), (*col, 255))
-            overlay.set_at((hx + 4, hy + 2), (*col, 255))
-            overlay.set_at((hx + 2, hy + 3), (225, 245, 255, 255))
-            overlay.set_at((hx + 4, hy + 3), (225, 245, 255, 255))
+            style = int(cosmetic_by_slot["glasses"].rsplit("_", 1)[-1]) % 5
+            if style == 3:
+                pygame.draw.rect(overlay, (15, 18, 27), (hx + 1, hy + 2, 5, 2))
+                overlay.set_at((hx + 2, hy + 2), (*col, 255))
+                overlay.set_at((hx + 4, hy + 2), (*col, 255))
+            else:
+                pygame.draw.rect(overlay, (15, 18, 27), (hx + 1, hy + 2, 5, 2))
+                overlay.set_at((hx + 2, hy + 2), (*col, 255))
+                overlay.set_at((hx + 4, hy + 2), (*col, 255))
+                if style in (1, 2, 4):
+                    overlay.set_at((hx + 2, hy + 3), (225, 245, 255, 255))
+                    overlay.set_at((hx + 4, hy + 3), (225, 245, 255, 255))
 
         if "clothing" in cosmetic_by_slot:
             col = self.cosmetic_color(cosmetic_by_slot["clothing"])
             edge = tuple(max(0, c // 3) for c in col)
-            # Small chest plate, piping and badge stay inside the existing torso silhouette.
-            pygame.draw.line(overlay, edge, (tx + 1, ty + 1), (tx + 4, ty + 1))
-            pygame.draw.rect(overlay, col, (tx + 2, ty + 2, 2, 3))
-            overlay.set_at((tx + 3, ty + 3), (245, 245, 255, 255))
+            style = int(cosmetic_by_slot["clothing"].rsplit("_", 1)[-1]) % 5
+            pygame.draw.rect(overlay, edge, (tx + 1, ty + 1, 4, 6))
+            pygame.draw.rect(overlay, col, (tx + 2, ty + 1, 2, 6))
+            if style == 0:  # jacket and badge
+                pygame.draw.line(overlay, tuple(min(255, c + 45) for c in col), (tx + 2, ty + 1), (tx + 2, ty + 6))
+                overlay.set_at((tx + 4, ty + 3), (255, 228, 120, 255))
+            elif style == 1:  # neon suit
+                pygame.draw.line(overlay, tuple(min(255, c + 65) for c in col), (tx + 1, ty + 2), (tx + 4, ty + 4))
+                pygame.draw.line(overlay, tuple(min(255, c + 65) for c in col), (tx + 4, ty + 2), (tx + 1, ty + 4))
+            elif style == 2:  # utility vest
+                pygame.draw.rect(overlay, edge, (tx + 2, ty + 2, 1, 2))
+                pygame.draw.rect(overlay, edge, (tx + 4, ty + 2, 1, 2))
+                pygame.draw.line(overlay, tuple(min(255, c + 40) for c in col), (tx + 3, ty + 1), (tx + 3, ty + 6))
+            elif style == 3:  # arctic coat
+                pygame.draw.rect(overlay, (230, 240, 250), (tx + 2, ty + 1, 2, 1))
+                pygame.draw.line(overlay, tuple(min(255, c + 35) for c in col), (tx + 3, ty + 2), (tx + 3, ty + 6))
+            else:  # tuxedo
+                pygame.draw.polygon(overlay, (235, 240, 250), [(tx + 2, ty + 1), (tx + 3, ty + 2), (tx + 2, ty + 4)])
+                pygame.draw.polygon(overlay, (235, 240, 250), [(tx + 4, ty + 1), (tx + 3, ty + 2), (tx + 4, ty + 4)])
+                overlay.set_at((tx + 3, ty + 3), (245, 245, 255, 255))
 
         if facing < 0:
             overlay = pygame.transform.flip(overlay, True, False)
         for py in range(result.get_height()):
             for px in range(result.get_width()):
                 detail = overlay.get_at((px, py))
-                if detail.a and result.get_at((px, py)).a:
+                # Keep the exact sprite alpha mask used by hit detection while recoloring
+                # the head's existing outline pixels so hats remain visible in-game.
+                if detail.a and sprite.get_at((px, py)).a:
                     result.set_at((px, py), detail)
 
         if len(self.agent_cosmetic_cache) >= 512:

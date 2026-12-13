@@ -64,6 +64,8 @@ class LutuputuGame:
         pygame.mouse.set_visible(False)
         self.canvas = pygame.Surface((INTERNAL_W, INTERNAL_H))
         self.shake_buf = pygame.Surface((WINDOW_W, WINDOW_H))
+        self.canvas_viewport = pygame.Rect(0, 0, WINDOW_W, WINDOW_H)
+        self.canvas_scale = WINDOW_W / float(INTERNAL_W)
         self.clock = pygame.time.Clock()
         self.fps_ema = 60.0
         self.sim_accumulator = 0.0
@@ -314,7 +316,17 @@ class LutuputuGame:
 
     def _screen_to_canvas(self, pos):
         sw, sh = self.screen.get_size()
-        return (int(pos[0] * INTERNAL_W / max(1, sw)), int(pos[1] * INTERNAL_H / max(1, sh)))
+        scale = min(sw / float(INTERNAL_W), sh / float(INTERNAL_H))
+        vw, vh = int(round(INTERNAL_W * scale)), int(round(INTERNAL_H * scale))
+        left, top = (sw - vw) // 2, (sh - vh) // 2
+        x, y = pos[0] - left, pos[1] - top
+        if x < 0 or y < 0 or x >= vw or y >= vh:
+            return (-INTERNAL_W, -INTERNAL_H)
+        return (int(x * INTERNAL_W / max(1, vw)), int(y * INTERNAL_H / max(1, vh)))
+
+    def _normalized_to_canvas(self, point):
+        sw, sh = self.screen.get_size()
+        return self._screen_to_canvas((float(point[0]) * sw, float(point[1]) * sh))
 
     def _all_sp_levels(self):
         return SINGLEPLAYER_LEVELS + load_custom_levels()
@@ -535,7 +547,7 @@ class LutuputuGame:
         }
 
         # Merge Mini Militia Twin-Stick Mobile Touch Controls!
-        t_inp = self.touch.update_gameplay(mx, my, mbtns[0], self.world)
+        t_inp = self.touch.update_gameplay(mx, my, mbtns[0], self.world, normalized_to_canvas=self._normalized_to_canvas)
         if t_inp["active"]:
             inp["left"] = inp["left"] or t_inp["left"]
             inp["right"] = inp["right"] or t_inp["right"]
@@ -573,7 +585,7 @@ class LutuputuGame:
                 return
 
             if ev.type in (pygame.FINGERDOWN, pygame.FINGERMOTION, pygame.FINGERUP):
-                self.touch.feed_pygame_finger_event(ev)
+                self.touch.feed_pygame_finger_event(ev, self._normalized_to_canvas)
 
             if ev.type in (pygame.KEYDOWN, pygame.MOUSEBUTTONDOWN, pygame.FINGERDOWN):
                 if not self.music_started:
@@ -1201,26 +1213,38 @@ class LutuputuGame:
 
         self.touch.flush_fs_rects()
 
-        # 1. Scale crisp 480x270 pixel world onto 960x540 window
+        # Preserve the game's 16:9 layout and keep the mouse cursor/pointer map aligned.
         ox, oy = self.vfx.get_shake_offset() if self.state == "playing" else (0, 0)
-        win_size = self.screen.get_size()
-        if ox == 0 and oy == 0:
-            pygame.transform.scale(self.canvas, win_size, self.screen)
-        else:
-            if self.shake_buf.get_size() != win_size:
-                self.shake_buf = pygame.Surface(win_size)
-            pygame.transform.scale(self.canvas, win_size, self.shake_buf)
-            self.screen.fill((8, 10, 18))
-            self.screen.blit(self.shake_buf, (ox * 2, oy * 2))
+        sw, sh = self.screen.get_size()
+        view_scale = min(sw / float(INTERNAL_W), sh / float(INTERNAL_H))
+        view_w = max(1, int(round(INTERNAL_W * view_scale)))
+        view_h = max(1, int(round(INTERNAL_H * view_scale)))
+        view_x, view_y = (sw - view_w) // 2, (sh - view_h) // 2
+        self.canvas_viewport = pygame.Rect(view_x, view_y, view_w, view_h)
+        self.canvas_scale = view_scale
+        self.screen.fill((5, 7, 13))
+        if self.shake_buf.get_size() != (view_w, view_h):
+            self.shake_buf = pygame.Surface((view_w, view_h))
+        pygame.transform.scale(self.canvas, (view_w, view_h), self.shake_buf)
+        self.screen.blit(self.shake_buf, (view_x + int(round(ox * view_scale)), view_y + int(round(oy * view_scale))))
 
-        # 2. Flush razor-sharp 960x540 outlined pixel text layer on top!
-        self.assets.flush_text_layer(self.screen, ox * 2, oy * 2)
+        self.assets.flush_text_layer(
+            self.screen,
+            int(round(ox * view_scale)),
+            int(round(oy * view_scale)),
+            viewport=self.canvas_viewport,
+        )
 
         # 3. Draw high-visibility Neon Tactical Mouse Pointer (Desktop only — hidden on touch phones!)
         if not self.touch.is_mobile_active():
             in_live_combat = (self.state == "playing" and self.world is not None and not self.world.match_over)
             recoil = self.world.local_agent.gun_kick if (in_live_combat and self.world.local_agent) else 0.0
-            self.assets.draw_custom_cursor(self.screen, in_gameplay=in_live_combat, recoil=recoil)
+            self.assets.draw_custom_cursor(
+                self.screen,
+                in_gameplay=in_live_combat,
+                recoil=recoil,
+                cursor_scale=view_scale / 2.0,
+            )
 
         pygame.display.flip()
 
@@ -1288,22 +1312,22 @@ class LutuputuGame:
             ("EXIT", "exit_game", PALETTE["ui_red"]),
         ]
         for idx, (lbl, act, col) in enumerate(items):
-            r = pygame.Rect(35, 77 + idx * 31, 180, 25)
+            r = pygame.Rect(22, 76 + idx * 32, 184, 27)
             self._draw_button(r, lbl, selected=(self.menu_cursor == idx), accent=col, mx=mx, my=my, anim_idx=idx)
             self.ui_buttons.append((r, act))
 
-        news_rect = pygame.Rect(234, 72, 216, 101)
+        news_rect = pygame.Rect(218, 72, 244, 88)
         pygame.draw.rect(self.canvas, (13, 19, 32), news_rect, border_radius=4)
         pygame.draw.rect(self.canvas, PALETTE["ui_border"], news_rect, 1, border_radius=4)
         self.assets.draw_text(self.canvas, "NEWS / ANNOUNCEMENTS", news_rect.centerx, news_rect.y + 10, PALETTE["ui_gold"], size="sm", center=True)
         news = self.api_data["news"] or [{"title": "FIELD REPORT", "body": msg} for msg in NEWS]
         for idx, item in enumerate(news[:3]):
-            title = str(item.get("title", "UPDATE"))[:28]
+            title = str(item.get("title", "UPDATE"))[:26]
             body = str(item.get("body", ""))
-            self.assets.draw_text(self.canvas, title, news_rect.x + 8, news_rect.y + 28 + idx * 22, PALETTE["ui_accent"], size="sm")
-            self.assets.draw_text(self.canvas, body[:35], news_rect.x + 8, news_rect.y + 38 + idx * 22, PALETTE["muted"], size="sm")
+            self.assets.draw_text(self.canvas, title, news_rect.x + 8, news_rect.y + 25 + idx * 18, PALETTE["ui_accent"], size="sm")
+            self.assets.draw_text(self.canvas, body[:30], news_rect.x + 8, news_rect.y + 34 + idx * 18, PALETTE["muted"], size="sm")
 
-        social_rect = pygame.Rect(234, 180, 216, 40)
+        social_rect = pygame.Rect(218, 165, 244, 38)
         pygame.draw.rect(self.canvas, (13, 19, 32), social_rect, border_radius=4)
         pygame.draw.rect(self.canvas, (72, 106, 147), social_rect, 1, border_radius=4)
         profile = self.settings.profile
@@ -1311,22 +1335,23 @@ class LutuputuGame:
         friend_count = len(self.api_data["friends"] or profile.get("friends", []))
         latest = (self.api_data["chat"] or [{}])[-1]
         chat_preview = str(latest.get("message", "T = GLOBAL CHAT  |  F1-F8 = STICKERS"))
-        self.assets.draw_text(self.canvas, f"FRIENDS {friend_count}  |  {chat_preview[:29]}", social_rect.x + 8, social_rect.y + 25, PALETTE["muted"], size="sm")
-        open_social = pygame.Rect(234, 221, 216, 19)
+        self.assets.draw_text(self.canvas, f"FRIENDS {friend_count}  |  {chat_preview[:18]}", social_rect.x + 8, social_rect.y + 25, PALETTE["muted"], size="sm")
+        open_social = pygame.Rect(218, 206, 244, 21)
         self._draw_button(open_social, "FRIENDS / CHAT / SHOP", accent=PALETTE["ui_purple"], mx=mx, my=my, text_size="sm")
         self.ui_buttons.append((open_social, "goto_social"))
 
         self._draw_top_fullscreen_btn(mx, my)
 
-        self.assets.draw_text(
-            self.canvas,
-            "100 COSMETICS  |  11 MODES  |  CROSS-DEVICE ROOMS  |  PC & PHONE",
-            INTERNAL_W // 2,
-            234,
-            PALETTE["muted"],
-            size="sm",
-            center=True,
-        )
+        if self.exit_banner_timer <= 0:
+            self.assets.draw_text(
+                self.canvas,
+                "100 COSMETICS  |  11 MODES  |  CROSS-DEVICE ROOMS  |  PC & PHONE",
+                INTERNAL_W // 2,
+                235,
+                PALETTE["muted"],
+                size="sm",
+                center=True,
+            )
         self._draw_credits_footer()
 
         if self.exit_banner_timer > 0:
@@ -1334,7 +1359,7 @@ class LutuputuGame:
                 self.canvas,
                 "WEB BUILD ACTIVE - CLOSE BROWSER TAB ANYTIME TO EXIT!",
                 INTERNAL_W // 2,
-                215,
+                235,
                 PALETTE["ui_green"],
                 size="sm",
                 center=True,
@@ -1342,7 +1367,7 @@ class LutuputuGame:
 
     def _draw_profile_menu(self, mx, my):
         self._draw_menu_backdrop(1.0 / 60.0)
-        self.assets.draw_text(self.canvas, "AGENT HEADQUARTERS", INTERNAL_W // 2, 16, PALETTE["ui_accent"], size="lg", center=True)
+        self.assets.draw_text(self.canvas, "AGENT HEADQUARTERS", INTERNAL_W // 2, 15, PALETTE["ui_accent"], size="lg", center=True)
         self.ui_buttons = []
         tabs = [("CHARACTER", "character"), ("SOCIAL", "social"), ("NEWS / RANK", "news")]
         for i, (label, tab) in enumerate(tabs):
@@ -1358,16 +1383,22 @@ class LutuputuGame:
             for panel in (left, right):
                 pygame.draw.rect(self.canvas, (13, 19, 32), panel, border_radius=4)
                 pygame.draw.rect(self.canvas, PALETTE["ui_border"], panel, 1, border_radius=4)
-            pack = self.assets.get_agent_frames(self.settings.color_idx)
+            char_idx = self.settings.color_idx % len(PLAYER_CHARACTERS)
+            pack = self.assets.get_agent_frames(char_idx)
             sprite = pack["r"]["idle"][0]
-            self.canvas.blit(sprite, (left.centerx - sprite.get_width() // 2, left.y + 28))
+            sprite = self.assets.compose_agent_cosmetics(sprite, char_idx, "idle", 0, profile["equipped_cosmetics"], facing=1)
+            preview = pygame.transform.scale(sprite, (sprite.get_width() * 2, sprite.get_height() * 2))
+            self.canvas.blit(preview, (left.centerx - preview.get_width() // 2, left.y + 25))
             self.assets.draw_text(self.canvas, "LOADOUT PREVIEW", left.centerx, left.y + 13, PALETTE["muted"], size="sm", center=True)
+            self.assets.draw_text(self.canvas, self.settings.nickname, left.centerx, left.y + 78, PALETTE["white"], size="sm", center=True)
+            self.assets.draw_text(self.canvas, "EQUIPPED LOOK", left.centerx, left.y + 92, PALETTE["muted"], size="sm", center=True)
             for i, slot in enumerate(COSMETIC_SLOTS):
                 item_id = profile["equipped_cosmetics"].get(slot, "")
                 color = COSMETIC_BY_ID.get(item_id, {}).get("color", PALETTE["muted"])
-                rect = pygame.Rect(left.x + 12 + i * 34, left.y + 102, 27, 20)
-                pygame.draw.rect(self.canvas, color, rect)
-                self.assets.draw_text(self.canvas, slot[:1].upper(), rect.centerx, rect.centery, (10, 12, 20), size="sm", center=True)
+                rect = pygame.Rect(left.x + 9 + i * 34, left.y + 100, 25, 25)
+                icon = self.assets.get_cosmetic_icon(item_id or f"{slot}_00")
+                self.canvas.blit(icon, (rect.centerx - 12, rect.centery - 12))
+                pygame.draw.rect(self.canvas, color, rect, 1)
             self.assets.draw_text(self.canvas, f"OWNED: {len(profile['owned_cosmetics'])}/100", left.centerx, left.y + 132, PALETTE["ui_green"], size="sm", center=True)
 
             slot = COSMETIC_SLOTS[self.profile_slot_idx]
@@ -1383,9 +1414,9 @@ class LutuputuGame:
             self.assets.draw_text(self.canvas, slot.upper(), right.centerx, right.y + 36, PALETTE["ui_gold"], size="sm", center=True)
             card = pygame.Rect(right.x + 16, right.y + 56, right.w - 32, 45)
             pygame.draw.rect(self.canvas, (22, 30, 48), card, border_radius=3)
-            pygame.draw.rect(self.canvas, selected["color"], (card.x + 7, card.y + 8, 28, 28))
-            self.assets.draw_text(self.canvas, selected["name"], card.x + 43, card.y + 13, PALETTE["white"], size="sm")
-            self.assets.draw_text(self.canvas, f"{self.profile_item_idx + 1}/25  |  {'OWNED' if owned else str(selected['price']) + ' C'}", card.x + 43, card.y + 29, PALETTE["ui_green"] if owned else PALETTE["ui_gold"], size="sm")
+            self.canvas.blit(self.assets.get_cosmetic_icon(selected["id"]), (card.x + 6, card.y + 10))
+            self.assets.draw_text(self.canvas, selected["name"][:24], card.x + 39, card.y + 13, PALETTE["white"], size="sm")
+            self.assets.draw_text(self.canvas, f"{self.profile_item_idx + 1}/25  |  {'OWNED' if owned else str(selected['price']) + ' C'}", card.x + 39, card.y + 29, PALETTE["ui_green"] if owned else PALETTE["ui_gold"], size="sm")
             r_prev = pygame.Rect(right.x + 16, right.y + 111, 59, 22)
             r_use = pygame.Rect(right.x + 82, right.y + 111, 104, 22)
             r_next = pygame.Rect(right.x + 193, right.y + 111, 59, 22)
@@ -1403,7 +1434,7 @@ class LutuputuGame:
             messages = self.api_data["chat"] or [{"username": "SYSTEM", "message": "Welcome agents. Keep it friendly."}]
             for i, message in enumerate(messages[-4:]):
                 name = str(message.get("username", "AGENT"))[:10]
-                body = str(message.get("message", ""))[:27]
+                body = str(message.get("message", ""))[:19]
                 self.assets.draw_text(self.canvas, f"{name}: {body}", chat_panel.x + 8, chat_panel.y + 29 + i * 15, PALETTE["white"] if i else PALETTE["ui_green"], size="sm")
             entry = pygame.Rect(chat_panel.x + 7, chat_panel.y + 94, 153, 21)
             pygame.draw.rect(self.canvas, (24, 31, 49), entry)
@@ -1432,9 +1463,12 @@ class LutuputuGame:
             for i, friend in enumerate(friends[:3]):
                 name = str(friend.get("username", friend.get("player_id", "AGENT")))[:15]
                 status = str(friend.get("status", "friend")).upper()[:8]
-                self.assets.draw_text(self.canvas, f"{name}  {status}", friend_panel.x + 9, friend_panel.y + 78 + i * 15, PALETTE["ui_green"] if status == "ACCEPTED" else PALETTE["muted"], size="sm")
-                if friend.get("direction") == "incoming" and status == "PENDING":
-                    accept = pygame.Rect(friend_panel.right - 59, friend_panel.y + 72 + i * 15, 52, 13)
+                incoming = friend.get("direction") == "incoming" and status == "PENDING"
+                shown_name = name[:9] if incoming else name
+                shown_status = "PEND" if incoming else status
+                self.assets.draw_text(self.canvas, f"{shown_name}  {shown_status}", friend_panel.x + 9, friend_panel.y + 78 + i * 15, PALETTE["ui_green"] if status == "ACCEPTED" else PALETTE["muted"], size="sm")
+                if incoming:
+                    accept = pygame.Rect(friend_panel.right - 58, friend_panel.y + 71 + i * 15, 50, 14)
                     self._draw_button(accept, "ACCEPT", accent=PALETTE["ui_green"], mx=mx, my=my, text_size="sm")
                     self.ui_buttons.append((accept, f"friend_accept_{friend.get('player_id', '')}"))
         else:
@@ -1479,7 +1513,7 @@ class LutuputuGame:
             ("BACK", "back", PALETTE["muted"]),
         ]
         for idx, (lbl, act, col) in enumerate(items):
-            r = pygame.Rect(INTERNAL_W // 2 - 95, 76 + idx * 34, 190, 26)
+            r = pygame.Rect(INTERNAL_W // 2 - 95, 76 + idx * 32, 190, 26)
             self._draw_button(r, lbl, selected=(self.menu_cursor == idx), accent=col, mx=mx, my=my, anim_idx=idx)
             self.ui_buttons.append((r, act))
         self._draw_top_fullscreen_btn(mx, my)
@@ -1750,15 +1784,15 @@ class LutuputuGame:
 
     def _draw_options_menu(self, mx, my):
         self._draw_menu_backdrop(1.0 / 60.0)
-        self.assets.draw_text(self.canvas, "OPTIONS, KEYBINDS & MOBILE HUD", INTERNAL_W // 2, 12, PALETTE["ui_gold"], size="md", center=True)
+        self.assets.draw_text(self.canvas, "CONTROLS & OPTIONS", INTERNAL_W // 2, 12, PALETTE["ui_gold"], size="md", center=True)
         self.options_buttons = []
 
         for idx, (act_id, label) in enumerate(KEYBIND_LABELS):
             col_i = idx % 2
             row_i = idx // 2
-            bx = 16 + col_i * 228
-            by = 25 + row_i * 22
-            r = pygame.Rect(bx, by, 218, 19)
+            bx = 8 + col_i * 232
+            by = 28 + row_i * 18
+            r = pygame.Rect(bx, by, 224, 16)
             waiting = (self.awaiting_rebind_key == act_id)
             hovered = (not self.touch.is_mobile_active()) and r.collidepoint(mx, my)
             bg = (70, 52, 18) if waiting else ((26, 42, 64) if hovered else (16, 20, 33))
@@ -1778,22 +1812,21 @@ class LutuputuGame:
             (f"VFX:{'MED' if self.settings.particles_high else 'CLEAN'}", "opt_particles", 76),
             (f"TOUCH:{self.settings.touch_mode.upper()}", "opt_touch", 76),
         ]
-        tx = 8
-        for lbl, act, tw in toggles:
-            r = pygame.Rect(tx, 184, tw, 22)
+        for idx, (lbl, act, _tw) in enumerate(toggles):
+            row_i, col_i = divmod(idx, 3)
+            r = pygame.Rect(8 + col_i * 156, 176 + row_i * 24, 148, 20)
             self._draw_button(r, lbl, accent=PALETTE["ui_accent"], mx=mx, my=my, text_size="sm")
             self.options_buttons.append((r, act))
-            tx += tw + 3
 
-        r_medit = pygame.Rect(16, 214, 152, 28)
+        r_medit = pygame.Rect(8, 232, 154, 25)
         self._draw_button(r_medit, "MOBILE HUD EDITOR", accent=PALETTE["ui_purple"], mx=mx, my=my, text_size="sm")
         self.options_buttons.append((r_medit, "goto_touch_editor"))
 
-        r_reset = pygame.Rect(178, 214, 136, 28)
+        r_reset = pygame.Rect(170, 232, 140, 25)
         self._draw_button(r_reset, "RESET DEFAULTS", accent=PALETTE["ui_red"], mx=mx, my=my, text_size="sm")
         self.options_buttons.append((r_reset, "opt_reset"))
 
-        r_back = pygame.Rect(324, 214, 140, 28)
+        r_back = pygame.Rect(318, 232, 154, 25)
         self._draw_button(r_back, "SAVE & BACK", accent=PALETTE["ui_green"], mx=mx, my=my)
         self.options_buttons.append((r_back, "back"))
 
