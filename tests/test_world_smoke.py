@@ -96,6 +96,106 @@ class ArenaSmokeTests(unittest.TestCase):
         agent.toggle_shield(self.audio, self.vfx)
         self.assertTrue(agent.shield_up)
 
+    def test_jetpack_wins_over_rope_climbing_and_stays_inside_room(self):
+        world = CombatWorld(
+            copy.deepcopy(MULTIPLAYER_MAPS[0]), "multiplayer", self.settings,
+            self.assets, self.audio, self.vfx, local_slot=0,
+        )
+        agent = world.add_agent(0, "LOCAL", PLAYER_CHARACTERS[0]["color"], char_idx=0)
+        room = world.rooms[agent.room_id]
+        rope = room.ropes[0]
+        agent.x = float(rope["x"] - agent.w * 0.5)
+        agent.y = float(rope["y1"] + 24)
+        agent.vy = 0.0
+        agent.on_ground = False
+        agent.update_physics(
+            FIXED_DT,
+            {"up": True, "jetpack": True},
+            room,
+            world,
+            self.assets.get_agent_frames(agent.char_idx),
+        )
+        self.assertFalse(agent.climbing)
+        self.assertTrue(agent.jetpack_active)
+        self.assertLess(agent.vy, 0.0)
+
+        class OpenRoom:
+            pixel_w, pixel_h = 400, 250
+            @staticmethod
+            def get_solid_rects_near(_rect):
+                return []
+            @staticmethod
+            def get_oneway_rects_near(_rect):
+                return []
+            @staticmethod
+            def touches_hazard(_rect):
+                return False
+
+        agent.y = 0.1
+        agent.vy = -80.0
+        agent._move_and_collide(FIXED_DT, OpenRoom(), world)
+        self.assertEqual(agent.y, 1.0)
+        self.assertEqual(agent.vy, 0.0)
+
+    def test_hide_box_can_be_exited_by_interact_or_movement(self):
+        for exit_input in ({"door_pressed": True}, {"right": True}, {"jump_pressed": True}):
+            with self.subTest(exit_input=exit_input):
+                world = CombatWorld(
+                    copy.deepcopy(MULTIPLAYER_MAPS[0]), "multiplayer", self.settings,
+                    self.assets, self.audio, self.vfx, local_slot=0,
+                )
+                agent = world.add_agent(0, "LOCAL", PLAYER_CHARACTERS[0]["color"], char_idx=0)
+                box = world.hide_boxes[0]
+                agent.x, agent.y = float(box["x"]), float(box["y"])
+                self.assertTrue(world.is_near_interactable(agent))
+                self.assertTrue(world.try_use_door_or_terminal(agent))
+                self.assertEqual(agent.hidden_box_id, box["id"])
+                self.assertTrue(world.is_near_interactable(agent))
+
+                agent.update_physics(
+                    FIXED_DT,
+                    exit_input,
+                    world.rooms[agent.room_id],
+                    world,
+                    self.assets.get_agent_frames(agent.char_idx),
+                )
+                self.assertIsNone(agent.hidden_box_id)
+                self.assertIsNone(box["occupant"])
+
+    def test_cosmetics_fit_all_character_poses_without_changing_hit_shape(self):
+        equipped = {
+            "hat": "hat_01",
+            "glasses": "glasses_02",
+            "clothing": "clothing_03",
+            "boots": "boots_04",
+        }
+        idle_masks = []
+        for char_idx in range(len(PLAYER_CHARACTERS)):
+            full_pack = self.assets.get_agent_frames(char_idx)
+            idle = full_pack["r"]["idle"][0]
+            idle_mask = pygame.mask.from_surface(idle).to_surface(
+                setcolor=(255, 255, 255, 255), unsetcolor=(0, 0, 0, 0),
+            )
+            idle_masks.append(pygame.image.tobytes(idle_mask, "RGBA"))
+            for side in ("r", "l"):
+                for pose, frames in full_pack[side].items():
+                    for frame_idx, sprite in enumerate(frames):
+                        with self.subTest(character=char_idx, side=side, pose=pose, frame=frame_idx):
+                            dressed = self.assets.compose_agent_cosmetics(
+                                sprite, char_idx, pose, frame_idx, equipped,
+                                facing=1 if side == "r" else -1,
+                            )
+                            self.assertEqual(dressed.get_size(), sprite.get_size())
+                            self.assertNotEqual(
+                                pygame.image.tobytes(dressed, "RGBA"),
+                                pygame.image.tobytes(sprite, "RGBA"),
+                            )
+                            self.assertEqual(
+                                pygame.mask.from_surface(dressed).count(),
+                                pygame.mask.from_surface(sprite).count(),
+                            )
+        self.assertEqual(len(set(idle_masks)), len(PLAYER_CHARACTERS))
+
     def test_sniper_headshot_kills_but_body_hit_does_not(self):
         world = CombatWorld(
             copy.deepcopy(MULTIPLAYER_MAPS[0]), "multiplayer", self.settings,

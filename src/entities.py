@@ -698,24 +698,27 @@ class Agent:
         return True
 
     def _body_sprite(self, assets):
+        return self._body_sprite_info(assets)[0]
+
+    def _body_sprite_info(self, assets):
         pack = assets.get_agent_frames(self.char_idx)
         side_key = "r" if self.facing >= 0 else "l"
         bank = pack[("flash_" + side_key) if self.hit_flash_timer > 0 else side_key]
         if self.crawling:
             idx = int(self.anim_timer * 8) % len(bank["crawl"]) if abs(self.vx) > 6 else 0
-            return bank["crawl"][idx]
+            return bank["crawl"][idx], "crawl", idx
         if not self.on_ground:
             if self.jetpack_active or self.jetpack_visual_hold > 0:
                 idx = int(self.idle_timer * 16) % len(bank["fly"])
-                return bank["fly"][idx]
+                return bank["fly"][idx], "fly", idx
             if self.vy < 15.0:
-                return bank["jump_up"][0]
-            return bank["jump_fall"][0]
+                return bank["jump_up"][0], "jump_up", 0
+            return bank["jump_fall"][0], "jump_fall", 0
         if self.run_intent and abs(self.vx) > 8.0:
             idx = int(self.anim_timer * 11) % len(bank["run"])
-            return bank["run"][idx]
+            return bank["run"][idx], "run", idx
         idx = int(self.idle_timer * 2.4) % len(bank["idle"])
-        return bank["idle"][idx]
+        return bank["idle"][idx], "idle", idx
 
     def hit_parts(self, assets, cam_x=0.0, cam_y=0.0):
         if self.hidden_box_id is not None:
@@ -946,6 +949,8 @@ class Agent:
         if self.jetpack_visual_hold > 0:
             self.jetpack_visual_hold = max(0.0, self.jetpack_visual_hold - dt)
 
+        hide_exit_handled = False
+
         if self.burn_timer > 0:
             self.burn_timer -= dt
             self.burn_tick -= dt
@@ -997,8 +1002,15 @@ class Agent:
         if inp.get("mine_pressed"):
             world.place_mine(self)
         if self.hidden_box_id is not None:
-            if inp.get("door_pressed"):
-                world.try_use_door_or_terminal(self)
+            # Interact, jump, or movement all give a clear way out on keyboard and touch.
+            # Mark the action consumed so the same E press cannot hide the player again
+            # later in this update after clearing hidden_box_id.
+            wants_cover_exit = any(inp.get(key) for key in (
+                "door_pressed", "jump_pressed", "left", "right", "up", "down", "jetpack",
+            )) or inp.get("dash_pressed")
+            if wants_cover_exit:
+                world.leave_hide_box(self)
+                hide_exit_handled = True
             if self.hidden_box_id is not None:
                 self.vx = self.vy = 0.0
                 return
@@ -1027,7 +1039,8 @@ class Agent:
         room_ropes = getattr(room, "ropes", [])
         rope = min(room_ropes, key=lambda r: abs(float(r["x"]) - self.cx), default=None)
         near_rope = bool(rope and abs(float(rope["x"]) - self.cx) <= 10.0 and float(rope["y1"]) - 10 <= self.cy <= float(rope["y2"]) + 10)
-        self.climbing = bool(near_rope and (inp.get("up") or inp.get("down")))
+        boost_requested = bool(inp.get("jetpack") and (self.jetpack_fuel > 1.0 or self.jetpack_overboost > 0))
+        self.climbing = bool(near_rope and (inp.get("up") or inp.get("down")) and not boost_requested)
 
         max_spd = 132.0 if not self.is_bot else 96.0
         if self.crawling:
@@ -1125,7 +1138,7 @@ class Agent:
 
         self._move_and_collide(dt, room, world)
 
-        if inp.get("door_pressed") and self.door_grace <= 0:
+        if inp.get("door_pressed") and self.door_grace <= 0 and not hide_exit_handled:
             world.try_use_door_or_terminal(self)
 
         if inp.get("shoot"):
@@ -1205,6 +1218,14 @@ class Agent:
                         self.on_ground = True
                         break
 
+        # Rooms can have an open sky edge, but the player must stay inside the playable
+        # room. Clamp the body instead of letting jetpack thrust escape the map.
+        if self.y < 1.0:
+            self.y = 1.0
+            if self.vy < 0.0:
+                self.vy = 0.0
+            self.on_ground = False
+
         if room.touches_hazard(self.rect):
             self.take_damage(2, self.cx, world, ignore_shield=True)
             if self.alive:
@@ -1220,7 +1241,9 @@ class Agent:
         if self.hidden_box_id is not None:
             return
 
-        spr = self._body_sprite(assets)
+        spr, pose, frame = self._body_sprite_info(assets)
+        if self.cosmetics and self.hit_flash_timer <= 0:
+            spr = assets.compose_agent_cosmetics(spr, self.char_idx, pose, frame, self.cosmetics, self.facing)
 
         # Exact flush ground alignment: bottom boot pixel sits directly on `self.y + self.h`.
         # floor() (not round()) keeps the sprite locked to the same pixel grid as the camera,
@@ -1273,23 +1296,6 @@ class Agent:
         if self.umbrella_kind and self.umbrella_durability > 0:
             umbrella = self._umbrella_sprite()
             surf.blit(umbrella, (int(self.cx - cam_x - 16), int(self.cy - cam_y - 16)))
-
-        for cosmetic_kind, cosmetic_id in self.cosmetics.items():
-            if not cosmetic_id:
-                continue
-            col = assets.cosmetic_color(cosmetic_id)
-            if cosmetic_kind == "hat":
-                pygame.draw.rect(surf, (12, 14, 20), (draw_x + 2, draw_y - 2, 8, 4))
-                pygame.draw.rect(surf, col, (draw_x + 3, draw_y - 3, 6, 3))
-            elif cosmetic_kind == "glasses":
-                pygame.draw.rect(surf, col, (draw_x + 2, draw_y + 4, 3, 2))
-                pygame.draw.rect(surf, col, (draw_x + 6, draw_y + 4, 3, 2))
-                pygame.draw.line(surf, (18, 20, 26), (draw_x + 5, draw_y + 5), (draw_x + 6, draw_y + 5))
-            elif cosmetic_kind == "clothing":
-                pygame.draw.rect(surf, col, (draw_x + 2, draw_y + 9, 7, 7))
-            elif cosmetic_kind == "boots":
-                pygame.draw.rect(surf, col, (draw_x + 1, draw_y + spr.get_height() - 4, 4, 3))
-                pygame.draw.rect(surf, col, (draw_x + 6, draw_y + spr.get_height() - 4, 4, 3))
 
         if self.melee_timer > 0:
             ang = self.aim_angle

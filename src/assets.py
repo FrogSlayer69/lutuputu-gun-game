@@ -12,6 +12,18 @@ from src.config import TILE_SIZE, INTERNAL_W, INTERNAL_H, PLAYER_CHARACTERS, WEA
 from src.meta import COSMETIC_BY_ID
 
 
+AGENT_SUIT_PALETTES = {
+    "spy": ((32, 42, 62), (56, 72, 102), (22, 26, 38), (242, 196, 158)),
+    "commando": ((52, 28, 34), (84, 44, 50), (28, 20, 22), (226, 174, 136)),
+    "ranger": ((28, 52, 34), (48, 86, 54), (34, 28, 20), (235, 188, 148)),
+    "phantom": ((24, 24, 30), (46, 44, 54), (60, 50, 24), (240, 210, 165)),
+    "valkyrie": ((48, 26, 68), (82, 46, 112), (34, 20, 48), (248, 204, 176)),
+    "titan": ((46, 64, 88), (168, 192, 218), (34, 46, 64), (236, 194, 160)),
+    "pyro": ((58, 34, 22), (108, 60, 28), (32, 24, 22), (232, 182, 142)),
+    "ninja": ((20, 30, 36), (34, 52, 60), (16, 22, 28), (238, 194, 158)),
+}
+
+
 def add_pixel_outline(surf, outline_color=(10, 12, 20)):
     """1px crisp dark pixel outline around any SRCALPHA sprite."""
     w, h = surf.get_size()
@@ -67,6 +79,7 @@ class AssetBank:
         self._gun_rot_cache = {}
         self._bg_cache = {}
         self.agent_cache = {}
+        self.agent_cosmetic_cache = {}
         self.enemy_sprites = self._build_enemies()
         self.pickups = self._build_pickups()
         self.mini_people = self._build_mini_people()
@@ -592,6 +605,93 @@ class AssetBank:
         item = COSMETIC_BY_ID.get(str(cosmetic_id))
         return tuple(item["color"]) if item else (205, 215, 235)
 
+    def compose_agent_cosmetics(self, sprite, char_idx, pose, frame, cosmetics, facing=1):
+        """Apply tiny pixel-art accessories against the sprite's actual pose anchors.
+
+        The base sprite remains the collision mask. Cosmetic pixels are kept inside its
+        alpha mask, and footwear is recolored from the real per-character boot pixels.
+        """
+        equipped = tuple(sorted(
+            (slot, str(item_id)) for slot, item_id in cosmetics.items()
+            if slot in ("hat", "clothing", "boots", "glasses") and str(item_id) in COSMETIC_BY_ID
+        ))
+        if not equipped:
+            return sprite
+        char_idx = int(char_idx) % len(PLAYER_CHARACTERS)
+        cache_key = (id(sprite), char_idx, pose, int(frame), -1 if facing < 0 else 1, equipped)
+        cached = self.agent_cosmetic_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        result = sprite.copy()
+        style = PLAYER_CHARACTERS[char_idx]["style"]
+        boot_color = AGENT_SUIT_PALETTES[style][2]
+        cosmetic_by_slot = {slot: item_id for slot, item_id in equipped}
+
+        if "boots" in cosmetic_by_slot:
+            boot_tint = self.cosmetic_color(cosmetic_by_slot["boots"])
+            min_y = max(0, result.get_height() - (6 if pose == "crawl" else 7))
+            for py in range(min_y, result.get_height()):
+                for px in range(result.get_width()):
+                    pixel = result.get_at((px, py))
+                    if pixel.a and tuple(pixel[:3]) == boot_color:
+                        result.set_at((px, py), (*boot_tint, pixel.a))
+
+        # Pose anchors are the same source-pixel coordinates used in get_agent_frames,
+        # plus the one-pixel outline border added by add_pixel_outline().
+        if pose == "crawl":
+            hx, hy = 14, 3
+            tx, ty = 8, 5
+        else:
+            if pose == "idle":
+                lean, bob = 0, int(frame) % 2
+            elif pose == "run":
+                lean = 1
+                bob = (0, 1, 0, 0, 1, 0)[int(frame) % 6]
+            elif pose in ("jump_up", "fly"):
+                lean, bob = 1, 0
+            else:
+                lean, bob = 0, 0
+            hx, hy = 6 + lean, 2 + bob
+            tx, ty = 6 + lean, 7 + bob
+
+        overlay = pygame.Surface(result.get_size(), pygame.SRCALPHA)
+        if "hat" in cosmetic_by_slot:
+            col = self.cosmetic_color(cosmetic_by_slot["hat"])
+            brim = (15, 18, 27)
+            pygame.draw.rect(overlay, brim, (hx - 1, hy, 8, 2))
+            pygame.draw.rect(overlay, col, (hx, hy - 1, 6, 2))
+            pygame.draw.line(overlay, tuple(min(255, c + 45) for c in col), (hx + 1, hy - 1), (hx + 4, hy - 1))
+
+        if "glasses" in cosmetic_by_slot:
+            col = self.cosmetic_color(cosmetic_by_slot["glasses"])
+            pygame.draw.rect(overlay, (15, 18, 27), (hx + 1, hy + 2, 5, 2))
+            overlay.set_at((hx + 2, hy + 2), (*col, 255))
+            overlay.set_at((hx + 4, hy + 2), (*col, 255))
+            overlay.set_at((hx + 2, hy + 3), (225, 245, 255, 255))
+            overlay.set_at((hx + 4, hy + 3), (225, 245, 255, 255))
+
+        if "clothing" in cosmetic_by_slot:
+            col = self.cosmetic_color(cosmetic_by_slot["clothing"])
+            edge = tuple(max(0, c // 3) for c in col)
+            # Small chest plate, piping and badge stay inside the existing torso silhouette.
+            pygame.draw.line(overlay, edge, (tx + 1, ty + 1), (tx + 4, ty + 1))
+            pygame.draw.rect(overlay, col, (tx + 2, ty + 2, 2, 3))
+            overlay.set_at((tx + 3, ty + 3), (245, 245, 255, 255))
+
+        if facing < 0:
+            overlay = pygame.transform.flip(overlay, True, False)
+        for py in range(result.get_height()):
+            for px in range(result.get_width()):
+                detail = overlay.get_at((px, py))
+                if detail.a and result.get_at((px, py)).a:
+                    result.set_at((px, py), detail)
+
+        if len(self.agent_cosmetic_cache) >= 512:
+            self.agent_cosmetic_cache.clear()
+        self.agent_cosmetic_cache[cache_key] = result
+        return result
+
     def get_agent_frames(self, char_or_color):
         """Build 8 distinct playable Character archetypes pre-baked for Right, Left, and Hit-Flash!
         Accepts either `char_idx` (int 0..7) or RGB `team_color` tuple.
@@ -612,17 +712,7 @@ class AssetBank:
             return self.agent_cache[cache_key]
 
         # Distinct outfit palettes per character archetype!
-        suit_palettes = {
-            "spy": ((32, 42, 62), (56, 72, 102), (22, 26, 38), (242, 196, 158)),
-            "commando": ((52, 28, 34), (84, 44, 50), (28, 20, 22), (226, 174, 136)),
-            "ranger": ((28, 52, 34), (48, 86, 54), (34, 28, 20), (235, 188, 148)),
-            "phantom": ((24, 24, 30), (46, 44, 54), (60, 50, 24), (240, 210, 165)),
-            "valkyrie": ((48, 26, 68), (82, 46, 112), (34, 20, 48), (248, 204, 176)),
-            "titan": ((46, 64, 88), (168, 192, 218), (34, 46, 64), (236, 194, 160)),
-            "pyro": ((58, 34, 22), (108, 60, 28), (32, 24, 22), (232, 182, 142)),
-            "ninja": ((20, 30, 36), (34, 52, 60), (16, 22, 28), (238, 194, 158)),
-        }
-        dark_suit, mid_suit, boots, skin = suit_palettes.get(style, suit_palettes["spy"])
+        dark_suit, mid_suit, boots, skin = AGENT_SUIT_PALETTES.get(style, AGENT_SUIT_PALETTES["spy"])
         jetpack_col = (132, 146, 168) if style != "titan" else (190, 210, 232)
         bright_band = (
             min(255, team_color[0] + 55),
@@ -678,6 +768,8 @@ class AssetBank:
             elif style == "titan":
                 # Heavy Arctic Riot Helmet + Glowing T-Visor
                 pygame.draw.rect(s, (215, 232, 248), (hx, hy, 6, 5))
+                pygame.draw.rect(s, (176, 199, 224), (hx - 1, hy + 1, 1, 3))
+                pygame.draw.rect(s, (176, 199, 224), (hx + 6, hy + 1, 1, 3))
                 pygame.draw.line(s, team_color, (hx + 2, hy + 2), (hx + 5, hy + 2))
                 pygame.draw.line(s, (28, 42, 64), (hx + 4, hy + 2), (hx + 4, hy + 4))
             elif style == "pyro":

@@ -449,9 +449,15 @@ class CombatWorld:
     def is_near_interactable(self, agent):
         if not agent or not agent.alive:
             return False
+        if agent.hidden_box_id is not None:
+            return True
         room = self.rooms.get(agent.room_id)
         if not room:
             return False
+        for box in self.hide_boxes:
+            if box["alive"] and box["room"] == agent.room_id and box["occupant"] is None:
+                if math.hypot(agent.cx - (box["x"] + 8), agent.cy - (box["y"] + 8)) <= 24.0:
+                    return True
         for term in room.terminals:
             if not term.get("hacked") and math.hypot((term["x"] + 7) - agent.cx, (term["y"] + 10) - agent.cy) <= 24.0:
                 return True
@@ -1014,9 +1020,7 @@ class CombatWorld:
             if not box["alive"] or box["room"] != agent.room_id or math.hypot(agent.cx - (box["x"] + 8), agent.cy - (box["y"] + 8)) > 20.0:
                 continue
             if box["occupant"] == agent.slot_id:
-                box["occupant"] = None
-                agent.hidden_box_id = None
-                self.vfx.add_text(agent.cx, agent.y - 10, "OUT OF COVER", (255, 230, 135))
+                self.leave_hide_box(agent)
             elif box["occupant"] is None:
                 box["occupant"] = agent.slot_id
                 agent.hidden_box_id = box["id"]
@@ -1110,6 +1114,19 @@ class CombatWorld:
                     })
                 return True
         return False
+
+    def leave_hide_box(self, agent):
+        """Clear a hide-box occupant even if their current position drifted slightly."""
+        box_id = agent.hidden_box_id
+        if box_id is None:
+            return False
+        for box in self.hide_boxes:
+            if box["id"] == box_id and box["occupant"] == agent.slot_id:
+                box["occupant"] = None
+                break
+        agent.hidden_box_id = None
+        self.vfx.add_text(agent.cx, agent.y - 10, "OUT OF COVER", (255, 230, 135))
+        return True
 
     def maybe_spawn_drop(self, x, y, room_id, guaranteed=False):
         if not guaranteed and random.random() > 0.45:
@@ -1986,10 +2003,18 @@ class CombatWorld:
         for rope in room.ropes:
             rx = int(rope["x"] - cx)
             y1, y2 = int(rope["y1"] - cy), int(rope["y2"] - cy)
-            pygame.draw.line(surf, (44, 37, 28), (rx, y1), (rx, y2), 3)
-            pygame.draw.line(surf, (204, 170, 112), (rx, y1), (rx, y2), 1)
-            for ry in range(y1 + 4, y2, 8):
-                pygame.draw.line(surf, (175, 142, 93), (rx - 3, ry), (rx + 3, ry), 1)
+            # A single twisted cord with a staggered strand highlight; no horizontal
+            # crossbars, so it reads as rope rather than a ladder.
+            pygame.draw.line(surf, (48, 38, 29), (rx, y1), (rx, y2), 3)
+            pygame.draw.line(surf, (126, 91, 55), (rx, y1), (rx, y2), 1)
+            for ry in range(y1 + 1, y2, 3):
+                strand_x = rx + (1 if ((ry - y1) // 3) % 2 == 0 else -1)
+                if 0 <= strand_x < surf.get_width() and 0 <= ry < surf.get_height():
+                    surf.set_at((strand_x, ry), (220, 184, 126))
+            for ry, offset in ((y1 + 1, -1), (y1 + 2, 1), (y2 - 3, 1), (y2 - 2, -1)):
+                knot_x = rx + offset
+                if 0 <= knot_x < surf.get_width() and 0 <= ry < surf.get_height():
+                    surf.set_at((knot_x, ry), (184, 140, 87))
 
         for box in self.hide_boxes:
             if box["room"] != room.id or not box["alive"]:
@@ -2000,6 +2025,13 @@ class CombatWorld:
             pygame.draw.line(surf, (108, 77, 50), (bx + 2, by + 6), (bx + 14, by + 6), 1)
             pygame.draw.line(surf, (108, 77, 50), (bx + 2, by + 13), (bx + 14, by + 13), 1)
             pygame.draw.rect(surf, (242, 197, 103), (bx + 6, by + 8, 4, 4))
+            near_box = math.hypot(la.cx - (box["x"] + 8), la.cy - (box["y"] + 8)) <= 25.0
+            if box["occupant"] == la.slot_id:
+                key = self.settings.key_name("door")
+                self.assets.draw_text(surf, f"[{key}] OR MOVE: EXIT", bx + 8, by - 7, (255, 230, 135), size="sm", center=True)
+            elif near_box and box["occupant"] is None:
+                key = self.settings.key_name("door")
+                self.assets.draw_text(surf, f"[{key}] HIDE", bx + 8, by - 7, (130, 235, 255), size="sm", center=True)
 
         for mine in self.mines:
             if not mine["alive"] or mine["room"] != room.id:
