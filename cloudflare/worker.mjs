@@ -193,7 +193,8 @@ async function handleGameApi(request, env, url) {
     if (!playerId || !token || !match || Number(match[2]) > 24) return apiJson({ error: "Invalid purchase" }, 400);
     if (!await authorizePlayer(env, playerId, token)) return apiJson({ error: "Profile credentials do not match" }, 403);
     const slot = match[1], index = Number(match[2]);
-    const price = slot === "clothing" || index === 0 ? 0 : 80 + (index % 5) * 45;
+    // Every appearance item is free to unlock and equip; currency is for progression rewards.
+    const price = 0;
     const current = await env.DB.prepare("SELECT currency,cosmetics_json,equipped_json FROM profiles WHERE player_id=?").bind(playerId).first();
     if (!current) return apiJson({ error: "Profile not found" }, 404);
     let owned = [], equipped = {};

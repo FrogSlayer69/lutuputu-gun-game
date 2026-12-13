@@ -225,6 +225,8 @@ class LutuputuGame:
                     local["equipped_cosmetics"].update({k: v for k, v in row.get("equipped_cosmetics", {}).items() if k in COSMETIC_SLOTS and v in local["owned_cosmetics"]})
                     self.settings.save()
                     self.api_last_error = "PURCHASE / EQUIP COMPLETE"
+                else:
+                    self.api_last_error = "WARDROBE SAVE FAILED"
             elif purpose == "match_result":
                 self._api_request(f"/api/profile?id={self.settings.profile['player_id']}", purpose="profile")
                 self._api_request("/api/leaderboard?limit=6", purpose="leaderboard")
@@ -843,7 +845,8 @@ class LutuputuGame:
             item = [x for x in COSMETIC_CATALOG if x["slot"] == slot][self.profile_item_idx]
             profile = self.settings.profile
             if IS_WEB:
-                self._api_request("/api/store/purchase", {"player_id": profile["player_id"], "player_token": profile["player_token"], "item_id": item["id"]}, purpose="store_purchase")
+                if not self._api_request("/api/store/purchase", {"player_id": profile["player_id"], "player_token": profile["player_token"], "item_id": item["id"]}, purpose="store_purchase"):
+                    self.api_last_error = "WARDROBE SYNC UNAVAILABLE"
                 return
             if item["id"] in profile["owned_cosmetics"]:
                 profile["equipped_cosmetics"][slot] = item["id"]

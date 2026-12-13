@@ -13,12 +13,35 @@ from src.meta import COSMETIC_CATALOG
 
 
 class CosmeticEconomyTests(unittest.TestCase):
-    def test_all_clothing_styles_are_free_to_change_into(self):
-        clothing = [item for item in COSMETIC_CATALOG if item["slot"] == "clothing"]
-        other_paid_items = [item for item in COSMETIC_CATALOG if item["slot"] != "clothing" and item["id"].rsplit("_", 1)[-1] != "00"]
-        self.assertEqual(len(clothing), 25)
-        self.assertTrue(all(item["price"] == 0 for item in clothing))
-        self.assertTrue(all(item["price"] > 0 for item in other_paid_items))
+    def test_all_wardrobe_items_are_free(self):
+        self.assertEqual(len(COSMETIC_CATALOG), 100)
+        self.assertTrue(all(item["price"] == 0 for item in COSMETIC_CATALOG))
+
+    def test_unowned_hats_and_boots_equip_with_zero_credits(self):
+        from unittest.mock import patch
+        from main import LutuputuGame
+
+        for slot_index, slot, item_id in ((0, "hat", "hat_01"), (2, "boots", "boots_01")):
+            with self.subTest(slot=slot):
+                profile = {
+                    "currency": 0,
+                    "owned_cosmetics": ["hat_00", "clothing_00", "boots_00", "glasses_00"],
+                    "equipped_cosmetics": {name: f"{name}_00" for name in ("hat", "clothing", "boots", "glasses")},
+                }
+                game = object.__new__(LutuputuGame)
+                game.audio = SimpleNamespace(play=lambda *_args, **_kwargs: None)
+                game.settings = SimpleNamespace(profile=profile, save=lambda: None)
+                game.profile_slot_idx = slot_index
+                game.profile_item_idx = 1
+                game._sync_profile = lambda: None
+                game.api_last_error = ""
+
+                with patch("main.IS_WEB", False):
+                    game._trigger_action("profile_buy_equip")
+
+                self.assertEqual(profile["currency"], 0)
+                self.assertIn(item_id, profile["owned_cosmetics"])
+                self.assertEqual(profile["equipped_cosmetics"][slot], item_id)
 
 
 class FixedStepTests(unittest.TestCase):

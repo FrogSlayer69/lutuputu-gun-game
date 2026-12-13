@@ -23,8 +23,8 @@ for slot_index, slot in enumerate(COSMETIC_SLOTS):
             "slot": slot,
             "name": f"{style} {index + 1:02d}",
             "color": _PALETTE[(index + slot_index * 3) % len(_PALETTE)],
-            # Apparel is a free wardrobe choice; currency is reserved for other slots.
-            "price": 0 if slot == "clothing" or index == 0 else 80 + (index % 5) * 45,
+            # Cosmetics are a free wardrobe choice; currency is reserved for gameplay progression.
+            "price": 0,
         })
 COSMETIC_BY_ID = {item["id"]: item for item in COSMETIC_CATALOG}
 
