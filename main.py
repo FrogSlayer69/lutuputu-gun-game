@@ -1416,12 +1416,15 @@ class LutuputuGame:
             pygame.draw.rect(self.canvas, (22, 30, 48), card, border_radius=3)
             self.canvas.blit(self.assets.get_cosmetic_icon(selected["id"]), (card.x + 6, card.y + 10))
             self.assets.draw_text(self.canvas, selected["name"][:24], card.x + 39, card.y + 13, PALETTE["white"], size="sm")
-            self.assets.draw_text(self.canvas, f"{self.profile_item_idx + 1}/25  |  {'OWNED' if owned else str(selected['price']) + ' C'}", card.x + 39, card.y + 29, PALETTE["ui_green"] if owned else PALETTE["ui_gold"], size="sm")
+            item_status = "OWNED" if owned else ("FREE" if selected["price"] == 0 else f"{selected['price']} C")
+            status_color = PALETTE["ui_green"] if owned or selected["price"] == 0 else PALETTE["ui_gold"]
+            self.assets.draw_text(self.canvas, f"{self.profile_item_idx + 1}/25  |  {item_status}", card.x + 39, card.y + 29, status_color, size="sm")
             r_prev = pygame.Rect(right.x + 16, right.y + 111, 59, 22)
             r_use = pygame.Rect(right.x + 82, right.y + 111, 104, 22)
             r_next = pygame.Rect(right.x + 193, right.y + 111, 59, 22)
             self._draw_button(r_prev, "< ITEM", accent=PALETTE["ui_accent"], mx=mx, my=my, text_size="sm")
-            self._draw_button(r_use, "EQUIP" if owned else "BUY / EQUIP", accent=PALETTE["ui_green"], mx=mx, my=my, text_size="sm")
+            use_label = "EQUIP" if owned else ("GET FREE" if selected["price"] == 0 else "BUY / EQUIP")
+            self._draw_button(r_use, use_label, accent=PALETTE["ui_green"], mx=mx, my=my, text_size="sm")
             self._draw_button(r_next, "ITEM >", accent=PALETTE["ui_accent"], mx=mx, my=my, text_size="sm")
             self.ui_buttons.extend([(r_prev, "profile_item_prev"), (r_use, "profile_buy_equip"), (r_next, "profile_item_next")])
         elif self.profile_tab == "social":

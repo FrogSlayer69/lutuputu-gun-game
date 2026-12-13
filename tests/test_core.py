@@ -9,6 +9,16 @@ import pygame
 from types import SimpleNamespace
 
 from src.timing import consume_fixed_steps
+from src.meta import COSMETIC_CATALOG
+
+
+class CosmeticEconomyTests(unittest.TestCase):
+    def test_all_clothing_styles_are_free_to_change_into(self):
+        clothing = [item for item in COSMETIC_CATALOG if item["slot"] == "clothing"]
+        other_paid_items = [item for item in COSMETIC_CATALOG if item["slot"] != "clothing" and item["id"].rsplit("_", 1)[-1] != "00"]
+        self.assertEqual(len(clothing), 25)
+        self.assertTrue(all(item["price"] == 0 for item in clothing))
+        self.assertTrue(all(item["price"] > 0 for item in other_paid_items))
 
 
 class FixedStepTests(unittest.TestCase):
