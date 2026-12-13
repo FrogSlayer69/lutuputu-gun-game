@@ -373,7 +373,9 @@ class CombatWorld:
         self.next_grenade_spawn = random.uniform(23.0, 34.0)
         self.next_steel_umbrella_spawn = random.uniform(58.0, 82.0)
         for rid, room in self.rooms.items():
-            self.hide_boxes.append({"id": rid, "room": rid, "x": room.pixel_w * 0.5 - 8, "y": room.pixel_h - 32, "hp": 3, "alive": True, "occupant": None})
+            # Place the 20px crate on top of the guaranteed bottom floor row. The
+            # previous y=height-32 embedded it in the floor, so bullets hit terrain first.
+            self.hide_boxes.append({"id": rid, "room": rid, "x": room.pixel_w * 0.5 - 8, "y": room.pixel_h - 52, "hp": 3, "max_hp": 3, "alive": True, "occupant": None, "cracks": [], "damage_flash": 0.0})
         if self.game_mode == "doors":
             self._add_extra_door_links()
         self.next_proj_id = 1
@@ -539,13 +541,19 @@ class CombatWorld:
             if px < 0 or py < 0 or px >= room.pixel_w or py >= room.pixel_h or room.is_solid_px(px, py):
                 break
             ex, ey = px, py
+        beam_length = math.hypot(ex - mx, ey - my)
+        box_hit = self._first_hide_box_on_ray(agent.room_id, mx, my, ex, ey)
+        if box_hit:
+            box, hx, hy, beam_length = box_hit
+            ex, ey = hx, hy
+            self._damage_hide_box(box, damage, hx, hy, agent.slot_id, angle)
         targets = self.enemies if self.mode in ("singleplayer", "editor_test") else self.agents.values()
         for target in targets:
             if not target.alive or target.room_id != agent.room_id or target is agent:
                 continue
             if self.mode == "multiplayer" and target.slot_id == agent.slot_id:
                 continue
-            for step in range(0, max(1, distance), 2):
+            for step in range(0, max(1, int(beam_length)), 2):
                 hx = mx + math.cos(angle) * step
                 hy = my + math.sin(angle) * step
                 if target.hit_test_point(hx, hy, self.assets, self.cam_x, self.cam_y):
@@ -768,6 +776,11 @@ class CombatWorld:
                     break
             ex, ey = px, py
 
+        box_hit = self._first_hide_box_on_ray(agent.room_id, mx, my, ex, ey)
+        if box_hit:
+            box, hx, hy, _ = box_hit
+            self._damage_hide_box(box, damage, hx, hy, agent.slot_id, angle)
+
         if self.local_agent and agent.room_id == self.local_agent.room_id:
             self.vfx.arcs.append(LightningArc(mx, my, ex, ey, color=(0, 255, 240), life=0.16, jitter=1.4))
             self.vfx.emit_sparks(ex, ey, 5, angle + math.pi, 0.7, (80, 190), (0, 255, 240))
@@ -819,6 +832,53 @@ class CombatWorld:
                 box["alive"] = False
                 break
         agent.hidden_box_id = None
+
+    def _first_hide_box_on_ray(self, room_id, x1, y1, x2, y2):
+        distance = math.hypot(x2 - x1, y2 - y1)
+        steps = max(1, int(distance / 2.0))
+        boxes = [box for box in self.hide_boxes if box["alive"] and box["room"] == room_id]
+        for step in range(steps + 1):
+            along = distance * step / steps
+            x = x1 + (x2 - x1) * step / steps
+            y = y1 + (y2 - y1) * step / steps
+            for box in boxes:
+                if pygame.Rect(int(box["x"]), int(box["y"]), 16, 20).inflate(2, 2).collidepoint(int(x), int(y)):
+                    return box, x, y, along
+        return None
+
+    def _damage_hide_box(self, box, damage, x, y, owner_id, angle=0.0):
+        if not box.get("alive") or int(damage) <= 0:
+            return False
+        impact = max(1, min(3, int(damage) // 3))
+        box["hp"] = max(0, int(box.get("hp", 3)) - impact)
+        box["damage_flash"] = 0.10
+        local_x = max(2, min(13, int(x - box["x"])))
+        local_y = max(2, min(17, int(y - box["y"])))
+        box.setdefault("cracks", []).append((local_x, local_y))
+        self.vfx.emit_wood_splinters(x, y, count=3, direction=angle + math.pi, spread=0.75, speed_range=(35, 105), life_range=(0.20, 0.43))
+        self.audio.play("hit", 0.26)
+        self.rooms[box["room"]].loud_noise_timer = max(self.rooms[box["room"]].loud_noise_timer, 0.45)
+        if box["hp"] > 0:
+            return True
+
+        box["alive"] = False
+        center_x, center_y = box["x"] + 8, box["y"] + 10
+        self.vfx.emit_wood_splinters(center_x, center_y, count=18, direction=angle + math.pi, spread=math.pi, speed_range=(65, 205), life_range=(0.48, 0.95))
+        self.vfx.emit_sparks(x, y, 5, angle + math.pi, 1.2, (70, 155), (225, 181, 117), scale=1.25, gravity=240.0)
+        self.vfx.shockwaves.append(Shockwave(center_x, center_y, max_radius=15.0, speed=185.0, color=(213, 165, 101)))
+        self.vfx.add_shake(1.5)
+        self.audio.play("hit", 0.9)
+        self.add_killfeed("HIDEOUT DESTROYED")
+        self.vfx.add_text(center_x, box["y"] - 2, "COVER BROKEN", (230, 184, 116))
+
+        occupant = self.agents.get(box.get("occupant"))
+        if occupant and occupant.alive:
+            self.leave_hide_box(occupant)
+            occupant.vx = math.cos(angle) * 70.0
+            occupant.vy = min(occupant.vy, -62.0)
+            occupant.take_damage(max(1, min(4, int(damage) // 4)), x, self, attacker_slot=owner_id, ignore_shield=True)
+        box["occupant"] = None
+        return True
 
     def _projectile_contact(self, projectile, target):
         """Return the first visible pixel touched by the drawn projectile footprint."""
@@ -1354,6 +1414,8 @@ class CombatWorld:
             "camera": (self.cam_x, self.cam_y),
         }
         self.clock_time += dt
+        for box in self.hide_boxes:
+            box["damage_flash"] = max(0.0, box.get("damage_flash", 0.0) - dt)
         if self.room_wipe_timer > 0:
             self.room_wipe_timer = max(0.0, self.room_wipe_timer - dt)
 
@@ -1531,6 +1593,7 @@ class CombatWorld:
                 p.alive = False
                 continue
 
+            box_explosive_kinds = ("rocket", "seeker", "missile", "plasma", "grenade", "bomb_arc", "jet_bomb", "fireworks", "pass_bomb")
             hit_box = False
             for box in self.hide_boxes:
                 if not box["alive"] or box["room"] != p.room_id:
@@ -1538,22 +1601,18 @@ class CombatWorld:
                 box_rect = pygame.Rect(int(box["x"]), int(box["y"]), 16, 20)
                 if not box_rect.collidepoint(int(p.x), int(p.y)):
                     continue
-                if p.kind in ("rocket", "seeker", "missile", "plasma", "grenade", "bomb_arc", "fireworks", "pass_bomb", "jet_bomb"):
-                    box["hp"] -= max(1, min(3, p.damage // 3))
-                    if box["hp"] <= 0:
-                        occupant = self.agents.get(box.get("occupant"))
-                        box["alive"] = False
-                        if occupant:
-                            occupant.take_damage(occupant.max_hp, p.x, self, attacker_slot=p.owner_id, ignore_shield=True)
-                        self.add_killfeed("HIDEOUT DESTROYED")
+                if p.damage > 0:
+                    self._damage_hide_box(box, p.damage, p.x, p.y, p.owner_id, math.atan2(p.vy, p.vx))
                 hit_box = True
                 break
             if hit_box:
+                if p.kind in box_explosive_kinds:
+                    radius = 38.0 if p.kind in ("rocket", "seeker", "missile") else 25.0
+                    self._explode_at(p.room_id, p.x, p.y, radius, p.damage, p.owner_id, explosion_kind=p.kind)
                 p.alive = False
                 continue
 
-            explosive_kinds = ("rocket", "seeker", "missile", "plasma", "grenade", "bomb_arc", "jet_bomb", "fireworks", "pass_bomb")
-            if p.kind in explosive_kinds:
+            if p.kind in box_explosive_kinds:
                 for drone_owner in self.agents.values():
                     if drone_owner.drone_active and drone_owner.slot_id != p.owner_id and drone_owner.room_id == p.room_id and math.hypot(drone_owner.drone_x - p.x, drone_owner.drone_y - p.y) <= 10.0:
                         self._explode_at(p.room_id, p.x, p.y, 38.0 if p.kind in ("rocket", "seeker", "missile") else 25.0, p.damage, p.owner_id, explosion_kind=p.kind)
@@ -2020,11 +2079,26 @@ class CombatWorld:
             if box["room"] != room.id or not box["alive"]:
                 continue
             bx, by = int(box["x"] - cx), int(box["y"] - cy)
-            pygame.draw.rect(surf, (25, 30, 42), (bx, by, 16, 20))
-            pygame.draw.rect(surf, (168, 121, 72), (bx + 1, by + 1, 14, 18), 2)
-            pygame.draw.line(surf, (108, 77, 50), (bx + 2, by + 6), (bx + 14, by + 6), 1)
-            pygame.draw.line(surf, (108, 77, 50), (bx + 2, by + 13), (bx + 14, by + 13), 1)
-            pygame.draw.rect(surf, (242, 197, 103), (bx + 6, by + 8, 4, 4))
+            pygame.draw.rect(surf, (29, 25, 23), (bx, by + 2, 16, 18))
+            pygame.draw.rect(surf, (107, 70, 42), (bx + 1, by + 1, 14, 18))
+            pygame.draw.rect(surf, (171, 119, 69), (bx + 2, by + 2, 12, 16))
+            pygame.draw.line(surf, (211, 158, 95), (bx + 3, by + 3), (bx + 12, by + 3), 1)
+            pygame.draw.line(surf, (113, 75, 46), (bx + 2, by + 7), (bx + 13, by + 7), 1)
+            pygame.draw.line(surf, (113, 75, 46), (bx + 2, by + 13), (bx + 13, by + 13), 1)
+            pygame.draw.line(surf, (207, 150, 84), (bx + 4, by + 8), (bx + 4, by + 12), 1)
+            pygame.draw.line(surf, (207, 150, 84), (bx + 11, by + 14), (bx + 11, by + 17), 1)
+            for nail_x, nail_y in ((3, 4), (12, 4), (3, 15), (12, 15)):
+                nx, ny = bx + nail_x, by + nail_y
+                if 0 <= nx < surf.get_width() and 0 <= ny < surf.get_height():
+                    surf.set_at((nx, ny), (70, 61, 49))
+            for crack_index, (crack_x, crack_y) in enumerate(box.get("cracks", ())):
+                sx, sy = bx + crack_x, by + crack_y
+                direction = -1 if crack_index % 2 == 0 else 1
+                crack = [(sx, sy), (sx + direction, sy + 2), (sx - direction, sy + 4), (sx, sy + 6)]
+                pygame.draw.lines(surf, (67, 43, 28), False, crack, 1)
+                pygame.draw.line(surf, (224, 174, 110), (sx - 1, sy + 1), (sx, sy + 2), 1)
+            if box.get("damage_flash", 0.0) > 0:
+                pygame.draw.rect(surf, (239, 205, 146), (bx + 1, by + 1, 14, 18), 1)
             near_box = math.hypot(la.cx - (box["x"] + 8), la.cy - (box["y"] + 8)) <= 25.0
             if box["occupant"] == la.slot_id:
                 key = self.settings.key_name("door")

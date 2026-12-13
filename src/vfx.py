@@ -126,6 +126,58 @@ class PixelParticle:
             pygame.draw.circle(surf, col, (sx, sy), r)
 
 
+class WoodSplinter:
+    """Small rotating wood fragments that kick out and tumble after a crate breaks."""
+
+    __slots__ = ("x", "y", "vx", "vy", "angle", "spin", "w", "h", "color", "life", "max_life")
+
+    def __init__(self, x, y, vx, vy, angle, spin, w, h, color, life):
+        self.x, self.y = float(x), float(y)
+        self.vx, self.vy = float(vx), float(vy)
+        self.angle, self.spin = float(angle), float(spin)
+        self.w, self.h = float(w), float(h)
+        self.color = color
+        self.life = self.max_life = float(life)
+
+    def update(self, dt, solid_check=None):
+        self.life -= dt
+        if self.life <= 0.0:
+            return False
+        self.vy += 430.0 * dt
+        nx, ny = self.x + self.vx * dt, self.y + self.vy * dt
+        if solid_check and solid_check(nx, self.y):
+            self.vx = -self.vx * 0.38
+            self.spin *= 0.72
+        else:
+            self.x = nx
+        if solid_check and solid_check(self.x, ny):
+            if self.vy > 34.0:
+                self.vy = -self.vy * 0.30
+                self.vx *= 0.72
+            if abs(self.vy) < 38.0:
+                self.vy = 0.0
+                self.spin *= 0.55
+        else:
+            self.y = ny
+        self.angle += self.spin * dt
+        self.vx *= max(0.0, 1.0 - 0.35 * dt)
+        self.spin *= max(0.0, 1.0 - 0.45 * dt)
+        return True
+
+    def draw(self, surf, cam_x, cam_y):
+        if self.life < 0.10 and int(self.life * 90) % 2:
+            return
+        cx, cy = self.x - cam_x, self.y - cam_y
+        ca, sa = math.cos(self.angle), math.sin(self.angle)
+        hw, hh = self.w * 0.5, self.h * 0.5
+        local = [(-hw, -hh * 0.7), (hw * 0.42, -hh), (hw, -hh * 0.1), (hw * 0.68, hh), (-hw * 0.72, hh * 0.7)]
+        points = [(int(cx + px * ca - py * sa), int(cy + px * sa + py * ca)) for px, py in local]
+        pygame.draw.polygon(surf, (55, 38, 27), points)
+        pygame.draw.polygon(surf, self.color, points, 0)
+        if len(points) >= 3:
+            pygame.draw.line(surf, (224, 176, 112), points[0], points[1], 1)
+
+
 class ShellCasing:
     """Tiny bouncing brass shell casing."""
 
@@ -281,6 +333,7 @@ class VFXManager:
         self.sparks = []
         self.particles = []
         self.casings = []
+        self.wood_splinters = []
         self.shockwaves = []
         self.arcs = []
         self.ghosts = []
@@ -294,6 +347,7 @@ class VFXManager:
         self.sparks.clear()
         self.particles.clear()
         self.casings.clear()
+        self.wood_splinters.clear()
         self.shockwaves.clear()
         self.arcs.clear()
         self.ghosts.clear()
@@ -374,6 +428,28 @@ class VFXManager:
         """Crisp minimal hit feedback that NEVER blocks visibility of the player or enemy!"""
         self.emit_sparks(x, y, 2, 0, math.pi, (60, 135), color, scale=1.2, gravity=220.0)
 
+    def emit_wood_splinters(self, x, y, count=8, direction=0.0, spread=math.pi, speed_range=(55, 175), life_range=(0.35, 0.85)):
+        palette = ((172, 119, 69), (202, 151, 91), (130, 85, 51), (224, 180, 116))
+        scale = 1.0 if self.settings.particles_high else 0.58
+        amount = max(1, min(20, int(round(count * scale))))
+        for _ in range(amount):
+            if len(self.wood_splinters) >= 64:
+                break
+            angle = direction + random.uniform(-spread, spread)
+            speed = random.uniform(*speed_range)
+            self.wood_splinters.append(WoodSplinter(
+                x + random.uniform(-2.5, 2.5),
+                y + random.uniform(-2.5, 2.5),
+                math.cos(angle) * speed,
+                math.sin(angle) * speed - random.uniform(12.0, 55.0),
+                random.uniform(0.0, math.tau),
+                random.uniform(-12.0, 12.0),
+                random.uniform(3.0, 7.0),
+                random.uniform(2.0, 4.0),
+                random.choice(palette),
+                random.uniform(*life_range),
+            ))
+
     def update(self, dt, solid_check=None):
         if self.hitstop > 0:
             self.hitstop = max(0.0, self.hitstop - dt)
@@ -383,6 +459,7 @@ class VFXManager:
         self.sparks = [s for s in self.sparks if s.update(dt, solid_check)]
         self.particles = [p for p in self.particles if p.update(dt, solid_check)]
         self.casings = [c for c in self.casings if c.update(dt, solid_check)]
+        self.wood_splinters = [p for p in self.wood_splinters if p.update(dt, solid_check)]
         self.shockwaves = [w for w in self.shockwaves if w.update(dt)]
         self.arcs = [a for a in self.arcs if a.update(dt)]
         self.ghosts = [g for g in self.ghosts if g.update(dt)]
@@ -411,6 +488,8 @@ class VFXManager:
             a.draw(surf, cam_x, cam_y)
         for s in self.sparks:
             s.draw(surf, cam_x, cam_y)
+        for splinter in self.wood_splinters:
+            splinter.draw(surf, cam_x, cam_y)
 
         for lx, ly, rad, col in self.frame_lights:
             if -40 <= lx <= surf.get_width() + 40 and -40 <= ly <= surf.get_height() + 40:

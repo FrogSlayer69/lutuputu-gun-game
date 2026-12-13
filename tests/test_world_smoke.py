@@ -162,6 +162,38 @@ class ArenaSmokeTests(unittest.TestCase):
                 self.assertIsNone(agent.hidden_box_id)
                 self.assertIsNone(box["occupant"])
 
+    def test_gunfire_breaks_hide_box_with_splinters_and_releases_occupant(self):
+        world = CombatWorld(
+            copy.deepcopy(MULTIPLAYER_MAPS[0]), "multiplayer", self.settings,
+            self.assets, self.audio, VFXManager(self.settings), local_slot=0,
+        )
+        occupant = world.add_agent(0, "LOCAL", PLAYER_CHARACTERS[0]["color"], char_idx=0)
+        world.add_agent(1, "SHOOTER", PLAYER_CHARACTERS[1]["color"], is_remote=True, char_idx=1)
+        box = world.hide_boxes[0]
+        occupant.x, occupant.y = float(box["x"]), float(box["y"])
+        occupant.hidden_box_id = box["id"]
+        occupant.invuln_timer = occupant.door_grace = 0.0
+        box["occupant"] = occupant.slot_id
+        neutral_input = {"left": False, "right": False, "shoot": False, "jetpack": False, "mouse_aim_active": False}
+
+        for shot_id in range(3):
+            world.projectiles.append(Projectile(
+                900 + shot_id, 1, "player", box["room"], box["x"] + 8, box["y"] + 4,
+                0.0, 0.0, 2, kind="bullet",
+            ))
+            world.update(FIXED_DT, neutral_input)
+            if shot_id < 2:
+                self.assertTrue(box["alive"])
+                self.assertEqual(box["hp"], 2 - shot_id)
+                self.assertTrue(box["cracks"])
+
+        self.assertFalse(box["alive"])
+        self.assertIsNone(box["occupant"])
+        self.assertIsNone(occupant.hidden_box_id)
+        self.assertGreater(occupant.vx, 0.0)
+        self.assertTrue(occupant.alive)
+        self.assertGreater(len(world.vfx.wood_splinters), 0)
+
     def test_cosmetics_fit_all_character_poses_without_changing_hit_shape(self):
         equipped = {
             "hat": "hat_01",
