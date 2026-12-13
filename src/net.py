@@ -340,6 +340,7 @@ class RoomNetworkManager:
         self.sync_accum = 0.0
         self.hello_accum = 0.0
         self.my_join_info = {}
+        self._edge_joined = False
 
         if IS_WEB:
             try:
@@ -407,6 +408,7 @@ class RoomNetworkManager:
         self.force_return_lobby = False
         self.room_error = ""
         self.ping_ms = 0
+        self._edge_joined = False
         self.players.clear()
         self.votes.clear()
         self.peer_addrs.clear()
@@ -485,7 +487,10 @@ class RoomNetworkManager:
             "duration": self.duration,
             "lives": self.lives,
         }
-        self.my_join_info = dict(join_pkt, is_creator=False)
+        # Keep creator privileges on retries so a lost first packet can recreate the room.
+        # Once registered, the Durable Object treats this token as an existing member.
+        self.my_join_info = dict(join_pkt)
+        self._edge_joined = False
 
         if IS_WEB:
             try:
@@ -538,6 +543,7 @@ class RoomNetworkManager:
             "is_creator": False,
         }
         self.my_join_info = join_pkt
+        self._edge_joined = False
 
         if IS_WEB:
             try:
@@ -777,6 +783,7 @@ class RoomNetworkManager:
             self.my_name = pkt.get("name", self.my_name)
             self.my_char_idx = int(pkt.get("char_idx", self.my_char_idx)) % len(PLAYER_CHARACTERS)
             self.room_error = ""
+            self._edge_joined = edge_ok
             return True
         if pt == "host_changed":
             new_h = int(pkt.get("slot", 0))
@@ -812,6 +819,7 @@ class RoomNetworkManager:
                     self.my_name = info.get("name", self.my_name)
                     self.my_char_idx = c_i
                     self.my_vote = int(info.get("vote", self.my_vote))
+                    self._edge_joined = edge_ok
             self.players = new_players
             self.is_host = (self.my_slot >= 0 and self.my_slot == self.host_slot)
             mode_tag = "GLOBAL EDGE" if edge_ok else "LAN/LOCAL"
@@ -856,7 +864,7 @@ class RoomNetworkManager:
             elif not self.is_host and self.my_slot < 0 and not self.room_error and self.hello_accum >= 0.65:
                 self.hello_accum = 0.0
                 self.send_packet(self.my_join_info)
-        elif edge_ok and self.my_slot < 0 and not self.room_error and self.hello_accum >= 0.90:
+        elif edge_ok and not self._edge_joined and not self.room_error and self.hello_accum >= 0.90:
             self.hello_accum = 0.0
             self.send_packet(self.my_join_info)
 
