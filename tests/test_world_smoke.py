@@ -1,0 +1,192 @@
+"""Fast integration smoke checks for arena setup, connectivity, and controls."""
+import copy
+import math
+import os
+import unittest
+
+os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
+
+import pygame
+
+from src.assets import AssetBank
+from src.audio import SoundManager
+from src.config import FIXED_DT, MP_GAME_MODES, PLAYER_CHARACTERS, Settings, WEAPONS
+from src.entities import Projectile
+from src.levels import MULTIPLAYER_MAPS
+from src.vfx import VFXManager
+from src.world import CombatWorld
+
+
+class ArenaSmokeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        pygame.init()
+        pygame.display.set_mode((1, 1))
+        cls.settings = Settings()
+        cls.assets = AssetBank()
+        cls.audio = SoundManager(cls.settings)
+        cls.vfx = VFXManager(cls.settings)
+        cls.surface = pygame.Surface((480, 270))
+
+    @classmethod
+    def tearDownClass(cls):
+        pygame.quit()
+
+    def test_every_mode_runs_and_draws_on_every_builtin_map(self):
+        zero_input = {
+            "left": False, "right": False, "up": False, "down": False,
+            "shoot": False, "jetpack": False, "mouse_aim_active": False,
+            "aim_angle": 0.0,
+        }
+        for map_data in MULTIPLAYER_MAPS:
+            for mode in MP_GAME_MODES:
+                with self.subTest(map=map_data["name"], mode=mode["id"]):
+                    world = CombatWorld(
+                        copy.deepcopy(map_data), "multiplayer", self.settings,
+                        self.assets, self.audio, self.vfx, local_slot=0,
+                        game_mode=mode["id"], match_duration=60,
+                    )
+                    world.add_agent(0, "LOCAL", PLAYER_CHARACTERS[0]["color"], char_idx=0)
+                    world.add_agent(1, "REMOTE", PLAYER_CHARACTERS[1]["color"], is_remote=True, char_idx=1)
+                    world.update(FIXED_DT, zero_input)
+                    world.draw(self.surface)
+                    self.assertEqual(len(world.agents), 2)
+                    self.assertFalse(world.match_over)
+
+    def test_every_builtin_map_room_is_reachable_by_doors(self):
+        for map_data in MULTIPLAYER_MAPS:
+            with self.subTest(map=map_data["name"]):
+                world = CombatWorld(
+                    copy.deepcopy(map_data), "multiplayer", self.settings,
+                    self.assets, self.audio, self.vfx, local_slot=0,
+                )
+                start = int(map_data.get("start_room", 0))
+                seen = {start}
+                todo = [start]
+                while todo:
+                    room_id = todo.pop()
+                    for door in world.rooms[room_id].doors:
+                        target = int(door.get("target_room", -1))
+                        if target in world.rooms and target not in seen:
+                            seen.add(target)
+                            todo.append(target)
+                self.assertEqual(seen, set(world.rooms))
+                for room in world.rooms.values():
+                    self.assertGreater(room.pixel_w, 0)
+                    self.assertGreater(room.pixel_h, 0)
+                    self.assertTrue(room.grid[0][0])
+                    self.assertTrue(room.grid[-1][-1])
+
+    def test_base_weapon_and_ability_switching_preserves_original_guns(self):
+        self.assertTrue({"rpg", "railgun", "plasma"}.issubset(WEAPONS))
+        world = CombatWorld(
+            copy.deepcopy(MULTIPLAYER_MAPS[0]), "multiplayer", self.settings,
+            self.assets, self.audio, self.vfx, local_slot=0,
+        )
+        agent = world.add_agent(0, "LOCAL", PLAYER_CHARACTERS[0]["color"], char_idx=0)
+        agent.weapons.update({"rpg": 2, "railgun": 2, "plasma": 2})
+        agent.current_weapon = "rpg"
+        agent.cycle_weapon(1)
+        self.assertIn(agent.current_weapon, agent.weapons)
+        agent.unlock_all_powers()
+        initial = agent.current_power_id
+        agent.cycle_power(1)
+        self.assertNotEqual(agent.current_power_id, initial)
+        agent.toggle_shield(self.audio, self.vfx)
+        self.assertTrue(agent.shield_up)
+
+    def test_sniper_headshot_kills_but_body_hit_does_not(self):
+        world = CombatWorld(
+            copy.deepcopy(MULTIPLAYER_MAPS[0]), "multiplayer", self.settings,
+            self.assets, self.audio, self.vfx, local_slot=0,
+        )
+        shooter = world.add_agent(0, "SHOOTER", PLAYER_CHARACTERS[0]["color"], char_idx=0)
+        target = world.add_agent(1, "TARGET", PLAYER_CHARACTERS[1]["color"], char_idx=1)
+        target.invuln_timer = 0
+        target.x = shooter.x + 120
+
+        def hit_at(y):
+            projectile = Projectile(
+                100 + y, shooter.slot_id, "agent_0", target.room_id,
+                target.cx, y, 590, 0, WEAPONS["sniper"]["damage"], "bullet",
+            )
+            return world._apply_projectile_hit(projectile, target, shooter)
+
+        torso_y = target.y + target.h * 0.50
+        self.assertEqual(target.body_region_at(target.cx, torso_y, self.assets), "torso")
+        self.assertTrue(hit_at(torso_y))
+        self.assertEqual(target.hp, target.max_hp - WEAPONS["sniper"]["damage"])
+
+        target.hp = target.max_hp
+        target.invuln_timer = 0
+        head_y = target.y + 2
+        self.assertEqual(target.body_region_at(target.cx, head_y, self.assets), "head")
+        self.assertTrue(hit_at(head_y))
+        self.assertFalse(target.alive)
+
+    def test_fireworks_take_three_body_hits_to_kill(self):
+        world = CombatWorld(
+            copy.deepcopy(MULTIPLAYER_MAPS[0]), "multiplayer", self.settings,
+            self.assets, self.audio, self.vfx, local_slot=0,
+        )
+        shooter = world.add_agent(0, "SHOOTER", PLAYER_CHARACTERS[0]["color"], char_idx=0)
+        target = world.add_agent(1, "TARGET", PLAYER_CHARACTERS[1]["color"], char_idx=1)
+        target.invuln_timer = 0
+        target.x = shooter.x + 120
+        y = target.y + target.h * 0.50
+
+        for index in range(3):
+            target.invuln_timer = 0
+            projectile = Projectile(
+                index, shooter.slot_id, "agent_0", target.room_id,
+                target.cx, y, 320, 0, WEAPONS["fireworks"]["damage"], "fireworks",
+            )
+            world._apply_projectile_hit(projectile, target, shooter)
+            self.assertEqual(target.alive, index < 2)
+
+    def test_seeker_lock_uses_aim_cone_and_turn_rate(self):
+        world = CombatWorld(
+            copy.deepcopy(MULTIPLAYER_MAPS[0]), "multiplayer", self.settings,
+            self.assets, self.audio, self.vfx, local_slot=0,
+        )
+        shooter = world.add_agent(0, "SHOOTER", PLAYER_CHARACTERS[0]["color"], char_idx=0)
+        target = world.add_agent(1, "TARGET", PLAYER_CHARACTERS[1]["color"], char_idx=1)
+        shooter.x, shooter.y = 80, 80
+        target.x, target.y = shooter.x + 100, shooter.y + 36
+        target.invuln_timer = 0
+        self.assertEqual(world.pick_seeker_target(shooter, 0.0), target.slot_id)
+
+        target.x, target.y = shooter.x - 100, shooter.y
+        self.assertIsNone(world.pick_seeker_target(shooter, 0.0))
+
+        target.x, target.y = 100 + 100 * math.cos(0.5), 100 + 100 * math.sin(0.5)
+        seeker = Projectile(
+            1, shooter.slot_id, "agent_0", target.room_id,
+            100, 100, 200, 0, WEAPONS["seeker"]["damage"], "seeker",
+        )
+        seeker.locked_target_id = target.slot_id
+
+        class OpenRoom:
+            pixel_w, pixel_h = 1000, 500
+            @staticmethod
+            def is_solid_px(_x, _y):
+                return False
+
+        seeker.update(0.05, OpenRoom(), [target], self.vfx)
+        self.assertLessEqual(math.atan2(seeker.vy, seeker.vx), 2.7 * 0.05 + 1e-6)
+        self.assertGreater(math.atan2(seeker.vy, seeker.vx), 0)
+
+    def test_main_menu_and_all_agent_hq_tabs_draw(self):
+        from main import LutuputuGame
+
+        game = LutuputuGame()
+        game._draw_main_menu(-1, -1)
+        for tab in ("character", "social", "news"):
+            game.profile_tab = tab
+            game._draw_profile_menu(-1, -1)
+            self.assertTrue(game.ui_buttons)
+
+
+if __name__ == "__main__":
+    unittest.main()

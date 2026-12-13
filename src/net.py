@@ -7,27 +7,29 @@
   Map Voting, 30Hz combat + flying-bot sync, and synchronized post-match return to Room Lobby.
 """
 import json
+import math
 import random
 import time
 from src.config import IS_WEB, PLAYER_CHARACTERS
 
 EDGE_WS_BASE = "wss://lutuputu-gun-game.frogslayer69.workers.dev/ws/room/"
+EDGE_HTTP_BASE = "https://lutuputu-gun-game.frogslayer69.workers.dev"
 
 JS_EDGE_NET_BRIDGE = r"""
 (function() {
-    if (window.LutuNet && window.LutuNet.v === 4) return;
+    if (window.LutuNet && window.LutuNet.v === 5) return;
     if (window.LutuNet && window.LutuNet.keepTimer) {
         try { clearInterval(window.LutuNet.keepTimer); } catch(e) {}
     }
 
     function makeToken() {
         try {
-            var existing = window.sessionStorage.getItem("lutu_tab_token_v4");
+            var existing = window.sessionStorage.getItem("lutu_tab_token_v5");
             if (existing && existing.length >= 8) return existing;
             var uid = "t_" + (window.crypto && crypto.randomUUID
                 ? crypto.randomUUID().replace(/-/g, "").slice(0, 14)
                 : (Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-6)));
-            window.sessionStorage.setItem("lutu_tab_token_v4", uid);
+            window.sessionStorage.setItem("lutu_tab_token_v5", uid);
             return uid;
         } catch (e) {
             return "t_" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-5);
@@ -35,7 +37,7 @@ JS_EDGE_NET_BRIDGE = r"""
     }
 
     var net = {
-        v: 4,
+        v: 5,
         ws: null,
         bc: null,
         wsOpen: false,
@@ -48,6 +50,8 @@ JS_EDGE_NET_BRIDGE = r"""
         myId: "p_" + Math.random().toString(36).slice(2, 10),
         seq: 1,
         pendingQueue: [],
+        apiInbox: [],
+        apiSeq: 1,
         joinPayload: "",
         failCount: 0,
         reconnectTimer: null,
@@ -55,6 +59,31 @@ JS_EDGE_NET_BRIDGE = r"""
 
         getToken: function() {
             return this.myToken;
+        },
+
+        apiCall: function(path, bodyJson) {
+            var id = this.apiSeq++;
+            var body = null;
+            try { body = bodyJson ? JSON.parse(bodyJson) : null; } catch(e) {}
+            fetch("https://lutuputu-gun-game.frogslayer69.workers.dev" + path, {
+                method: body === null ? "GET" : "POST",
+                headers: { "Content-Type": "application/json" },
+                body: body === null ? undefined : JSON.stringify(body)
+            }).then(function(res) {
+                return res.json().then(function(data) { return { ok: res.ok, status: res.status, data: data }; });
+            }).catch(function(err) {
+                return { ok: false, status: 0, data: { error: String(err) } };
+            }).then(function(result) {
+                window.LutuNet.apiInbox.push({ id: id, result: result });
+                if (window.LutuNet.apiInbox.length > 40) window.LutuNet.apiInbox.shift();
+            });
+            return id;
+        },
+
+        pollApi: function() {
+            var out = JSON.stringify(this.apiInbox);
+            this.apiInbox = [];
+            return out;
         },
 
         setJoinPayload: function(jsonStr) {
@@ -166,7 +195,7 @@ JS_EDGE_NET_BRIDGE = r"""
 
             // Offline BroadcastChannel fallback ONLY active if Edge WS cannot be reached (failCount >= 3)
             try {
-                this.bc = new BroadcastChannel("lutuputu_room_v4_" + code);
+                this.bc = new BroadcastChannel("lutuputu_room_v5_" + code);
                 this.bc.onmessage = function(ev) {
                     if (self.wsOpen || self.failCount < 3) return;
                     try {
@@ -302,6 +331,9 @@ class RoomNetworkManager:
         self.force_return_lobby = False
 
         self.remote_targets = {}
+        self.remote_state_seq = {}
+        self.remote_prediction_age = {}
+        self.state_seq = 0
         self.sock = None
         self.host_port = 0
         self.peer_addrs = set()
@@ -337,6 +369,26 @@ class RoomNetworkManager:
         except Exception:
             return False
 
+    def api_call(self, path, payload=None):
+        """Queue a same-origin-independent Cloudflare API request in the web bridge."""
+        if not IS_WEB:
+            return None
+        try:
+            import platform
+            body = json.dumps(payload, separators=(",", ":")) if payload is not None else ""
+            return int(platform.window.LutuNet.apiCall(path, body))
+        except Exception:
+            return None
+
+    def poll_api(self):
+        if not IS_WEB:
+            return []
+        try:
+            import platform
+            return json.loads(str(platform.window.LutuNet.pollApi()) or "[]")
+        except Exception:
+            return []
+
     def set_toast(self, msg, duration=2.8):
         self.toast_text = msg
         self.toast_timer = duration
@@ -359,6 +411,8 @@ class RoomNetworkManager:
         self.votes.clear()
         self.peer_addrs.clear()
         self.remote_targets.clear()
+        self.remote_state_seq.clear()
+        self.remote_prediction_age.clear()
         if IS_WEB:
             try:
                 import platform
@@ -603,6 +657,8 @@ class RoomNetworkManager:
         self.start_payload = None
         self.force_return_lobby = False
         self.remote_targets.clear()
+        self.remote_state_seq.clear()
+        self.remote_prediction_age.clear()
         if broadcast_all and self.is_host:
             self.send_packet({"t": "back_to_lobby"})
         else:
@@ -925,7 +981,7 @@ class RoomNetworkManager:
 
         self.sync_accum += dt
         if self.sync_accum >= 0.033:
-            self.sync_accum = 0.0
+            self.sync_accum -= 0.033
             controlled = [
                 ag for ag in world.agents.values()
                 if not ag.is_remote
@@ -956,13 +1012,30 @@ class RoomNetworkManager:
                     "kl": ag.kills,
                     "dt": ag.deaths,
                     "sc": ag.score,
+                    "da": int(ag.drone_active),
+                    "dx": round(ag.drone_x, 1),
+                    "dy": round(ag.drone_y, 1),
+                    "dh": int(ag.drone_hp),
+                    "dc": int(ag.drone_controller_slot),
+                    "dr": round(ag.drone_hijack_timer, 2),
+                    "rt": round(ag.respawn_timer, 2),
+                    "gn": ag.grenades,
+                    "mn": ag.mine_charges,
+                    "wp": ag.weapons,
+                    "cos": ag.cosmetics,
+                    "pt": ag.power_timers,
                 })
             if states:
+                self.state_seq += 1
                 self.send_packet({
                     "t": "st",
+                    "q": self.state_seq,
                     "tm": round(world.match_timer, 1) if self.is_host else -1,
                     "agents": states,
                 })
+            for owner in world.agents.values():
+                if owner.drone_active and owner.slot_id != self.my_slot and owner.drone_controller_slot == self.my_slot:
+                    self.send_packet({"t": "drone_state", "owner": owner.slot_id, "room": owner.room_id, "x": round(owner.drone_x, 1), "y": round(owner.drone_y, 1), "hp": owner.drone_hp, "controller": self.my_slot, "timer": round(owner.drone_hijack_timer, 2)})
 
         for pkt in self._poll_raw():
             if self._handle_ping_pkt(pkt):
@@ -978,6 +1051,12 @@ class RoomNetworkManager:
                         world.match_timer = rem_t
                 for st in pkt.get("agents", []):
                     slot = int(st["s"])
+                    seq = int(pkt.get("q", 0))
+                    last_seq = self.remote_state_seq.get(slot, -1)
+                    if seq and seq <= last_seq:
+                        continue
+                    if seq:
+                        self.remote_state_seq[slot] = seq
                     ag = world.agents.get(slot)
                     if ag is None or not ag.is_remote:
                         continue
@@ -986,6 +1065,7 @@ class RoomNetworkManager:
                     if ag.room_id != new_room or abs(tx - ag.x) > 64.0 or abs(ty - ag.y) > 64.0:
                         ag.x, ag.y = tx, ty
                     self.remote_targets[slot] = (tx, ty)
+                    self.remote_prediction_age[slot] = 0.0
                     ag.room_id = new_room
                     ag.vx = float(st["vx"])
                     ag.vy = float(st["vy"])
@@ -993,7 +1073,10 @@ class RoomNetworkManager:
                     ag.facing = int(st["f"])
                     ag.hp = int(st["hp"])
                     ag.lives = int(st["lv"])
-                    ag.alive = bool(st["al"])
+                    alive_now = bool(st["al"])
+                    if ag.alive and not alive_now:
+                        world.drop_cosmetics(ag)
+                    ag.alive = alive_now
                     ag.crawling = bool(st["cr"])
                     ag.shield_up = bool(st["sh"])
                     ag.shield_durability = float(st["sd"])
@@ -1007,6 +1090,26 @@ class RoomNetworkManager:
                     ag.kills = max(ag.kills, int(st.get("kl", ag.kills)))
                     ag.deaths = max(ag.deaths, int(st.get("dt", ag.deaths)))
                     ag.score = max(ag.score, int(st.get("sc", ag.score)))
+                    ag.drone_active = bool(st.get("da", ag.drone_active))
+                    ag.drone_controller_slot = int(st.get("dc", ag.drone_controller_slot))
+                    ag.drone_hijack_timer = max(0.0, float(st.get("dr", ag.drone_hijack_timer)))
+                    if ag.drone_controller_slot == ag.slot_id:
+                        ag.drone_x = float(st.get("dx", ag.drone_x))
+                        ag.drone_y = float(st.get("dy", ag.drone_y))
+                    ag.drone_hp = int(st.get("dh", ag.drone_hp))
+                    ag.respawn_timer = max(0.0, float(st.get("rt", ag.respawn_timer)))
+                    ag.grenades = max(0, int(st.get("gn", ag.grenades)))
+                    ag.mine_charges = max(0, int(st.get("mn", ag.mine_charges)))
+                    if isinstance(st.get("wp"), dict):
+                        for weapon_id, ammo in st["wp"].items():
+                            if weapon_id in ag.weapons:
+                                ag.weapons[weapon_id] = max(-1, int(ammo))
+                    if isinstance(st.get("cos"), dict):
+                        ag.cosmetics = {k: v for k, v in st["cos"].items() if k in ("hat", "clothing", "boots", "glasses")}
+                    if isinstance(st.get("pt"), dict):
+                        for power_id, timer in st["pt"].items():
+                            if power_id in ag.power_timers:
+                                ag.power_timers[power_id] = max(0.0, float(timer))
             elif pt == "shot":
                 slot = int(pkt["slot"])
                 shooter = world.agents.get(slot)
@@ -1035,6 +1138,59 @@ class RoomNetworkManager:
                 shooter = world.agents.get(slot)
                 if shooter and shooter.is_remote:
                     world.trigger_emp(shooter, from_network=True)
+            elif pt == "laser":
+                shooter = world.agents.get(int(pkt.get("slot", -1)))
+                if shooter and shooter.is_remote:
+                    world.fire_laser(shooter, float(pkt["mx"]), float(pkt["my"]), float(pkt["ang"]), int(pkt["dmg"]), from_network=True)
+            elif pt == "gravity":
+                shooter = world.agents.get(int(pkt.get("slot", -1)))
+                if shooter and shooter.is_remote:
+                    shooter.aim_angle = float(pkt.get("ang", shooter.aim_angle))
+                    world.apply_gravity_field(shooter, push=bool(pkt.get("push")), from_network=True)
+            elif pt == "portal":
+                shooter = world.agents.get(int(pkt.get("slot", -1)))
+                if shooter and shooter.is_remote:
+                    world.portals.append({"owner": shooter.slot_id, "room": int(pkt["room"]), "x": float(pkt["x"]), "y": float(pkt["y"]), "angle": float(pkt["ang"]), "created": world.clock_time, "color": tuple(pkt.get("col", shooter.color))})
+            elif pt == "katana":
+                shooter = world.agents.get(int(pkt.get("slot", -1)))
+                if shooter and shooter.is_remote:
+                    world.swing_katana(shooter, float(pkt["ang"]), from_network=True)
+            elif pt == "grenade":
+                shooter = world.agents.get(int(pkt.get("slot", -1)))
+                if shooter and shooter.is_remote:
+                    angle = float(pkt["ang"])
+                    kind = str(pkt.get("kind", "grenade"))
+                    damage, color = (20, (255, 75, 70)) if kind == "pass_bomb" else (8, (255, 170, 65))
+                    world.spawn_projectile(shooter.slot_id, f"agent_{shooter.slot_id}", int(pkt["room"]), float(pkt["x"]) + math.cos(angle) * 9, float(pkt["y"]) + math.sin(angle) * 7, math.cos(angle) * 210, math.sin(angle) * 210 - 115, damage, kind, color)
+                    world.projectiles[-1].bounces = 1
+                    world.projectiles[-1].last_tick = 3
+            elif pt == "mine":
+                slot = int(pkt.get("slot", -1))
+                world.mines.append({"owner": slot, "room": int(pkt["room"]), "x": float(pkt["x"]), "y": float(pkt["y"]), "arm": 0.75, "alive": True, "hidden": True})
+            elif pt == "bomb_pass":
+                world.pass_bomb_holder = int(pkt.get("slot", -1))
+                world.pass_bomb_timer = float(pkt.get("timer", world.pass_bomb_timer))
+            elif pt == "chat":
+                text = str(pkt.get("text", ""))[:120]
+                sticker = str(pkt.get("sticker", ""))[:24]
+                name = str(pkt.get("name", f"P{int(pkt.get('slot', 0)) + 1}"))[:16]
+                if (text or sticker) and int(pkt.get("slot", -1)) != self.my_slot:
+                    world.chat_messages.append({"name": name, "text": text, "sticker": sticker, "time": world.clock_time})
+                    world.chat_messages = world.chat_messages[-30:]
+            elif pt == "drone_hijack":
+                owner = world.agents.get(int(pkt.get("owner", -1)))
+                if owner and owner.drone_active:
+                    owner.drone_controller_slot = int(pkt.get("slot", -1))
+                    owner.drone_hijack_timer = max(0.0, float(pkt.get("timer", 6.0)))
+            elif pt == "drone_state":
+                owner = world.agents.get(int(pkt.get("owner", -1)))
+                if owner:
+                    owner.drone_active = bool(int(pkt.get("hp", 0)) > 0)
+                    owner.drone_controller_slot = int(pkt.get("controller", owner.slot_id))
+                    owner.drone_hijack_timer = max(0.0, float(pkt.get("timer", 0.0)))
+                    owner.drone_x = float(pkt.get("x", owner.drone_x))
+                    owner.drone_y = float(pkt.get("y", owner.drone_y))
+                    owner.drone_hp = max(0, int(pkt.get("hp", owner.drone_hp)))
             elif pt == "door":
                 slot = int(pkt["slot"])
                 ag = world.agents.get(slot)
@@ -1075,13 +1231,14 @@ class RoomNetworkManager:
                         lv_txt = "INF" if world.unlimited_lives else str(pkt.get("lives", 0))
                         world.add_killfeed(f"{victim.name} DOWN ({lv_txt} LEFT)")
 
-        blend = min(1.0, 22.0 * dt)
+        blend = min(1.0, 1.0 - math.exp(-15.0 * max(0.0, dt)))
         for slot, (tx, ty) in list(self.remote_targets.items()):
             ag = world.agents.get(slot)
             if ag is None or not ag.is_remote or not ag.alive:
                 continue
-            pred_x = tx + ag.vx * dt * 0.45
-            pred_y = ty + ag.vy * dt * 0.45
+            age = min(0.55, self.remote_prediction_age.get(slot, 0.0) + dt)
+            self.remote_prediction_age[slot] = age
+            pred_x = tx + ag.vx * age
+            pred_y = ty + ag.vy * age
             ag.x += (pred_x - ag.x) * blend
             ag.y += (pred_y - ag.y) * blend
-            self.remote_targets[slot] = (tx + ag.vx * dt, ty + ag.vy * dt)

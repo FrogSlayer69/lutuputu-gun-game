@@ -12,6 +12,7 @@
 """
 import asyncio
 import copy
+import json
 import math
 import random
 import time
@@ -25,7 +26,7 @@ from src.config import (
     INTERNAL_H,
     WINDOW_W,
     WINDOW_H,
-    FPS,
+    FIXED_DT,
     IS_WEB,
     PALETTE,
     PLAYER_CHARACTERS,
@@ -48,6 +49,9 @@ from src.levels import SINGLEPLAYER_LEVELS, MULTIPLAYER_MAPS, load_custom_levels
 from src.net import RoomNetworkManager
 from src.editor import LevelEditor
 from src.touch import MobileTouchController, MobileControlEditor
+from src.timing import consume_fixed_steps
+from src.meta import COSMETIC_CATALOG, COSMETIC_SLOTS, COSMETIC_BY_ID, NEWS, STICKERS, apply_match_result, rank_name
+from src.meta import COSMETIC_CATALOG, COSMETIC_SLOTS, COSMETIC_BY_ID, NEWS, STICKERS, apply_match_result, rank_name
 
 
 class LutuputuGame:
@@ -62,6 +66,7 @@ class LutuputuGame:
         self.shake_buf = pygame.Surface((WINDOW_W, WINDOW_H))
         self.clock = pygame.time.Clock()
         self.fps_ema = 60.0
+        self.sim_accumulator = 0.0
 
         self.settings = Settings()
         self.assets = AssetBank()
@@ -116,9 +121,178 @@ class LutuputuGame:
 
         self.just_pressed_actions = set()
         self.just_released_actions = set()
+        self.profile_tab = "character"
+        self.profile_slot_idx = 0
+        self.profile_item_idx = 0
+        self.friend_entry = ""
+        self.friend_entry_active = False
+        self.chat_open = False
+        self.chat_input = ""
+        self.api_pending = {}
+        self.api_last_error = ""
+        self.api_profile_ready = not IS_WEB
+        self.api_data = {"leaderboard": [], "news": [], "tournaments": [], "friends": [], "chat": []}
+        self.api_refresh_timer = 0.0
+        self.match_result_recorded = False
+        if IS_WEB:
+            self._refresh_hq()
+
+    def _api_request(self, path, payload=None, purpose=""):
+        req_id = self.net.api_call(path, payload)
+        if req_id is not None:
+            self.api_pending[req_id] = purpose
+            return True
+        return False
+
+    def _refresh_hq(self):
+        if not IS_WEB:
+            return
+        player_id = self.settings.profile["player_id"]
+        self._api_request(f"/api/profile?id={player_id}", purpose="profile")
+        self._api_request("/api/leaderboard?limit=6", purpose="leaderboard")
+        self._api_request("/api/announcements", purpose="news")
+        self._api_request("/api/tournaments", purpose="tournaments")
+        self._api_request(f"/api/friends?player_id={player_id}", purpose="friends")
+        self._api_request("/api/chat?room=GLOBAL", purpose="chat_history")
+
+    def _sync_profile(self):
+        profile = self.settings.profile
+        self._api_request("/api/profile/sync", {
+            "player_id": profile["player_id"],
+            "player_token": profile["player_token"],
+            "username": self.settings.nickname,
+        }, purpose="profile_sync")
+
+    def _poll_api(self):
+        for item in self.net.poll_api():
+            req_id = int(item.get("id", -1))
+            purpose = self.api_pending.pop(req_id, "")
+            result = item.get("result", {})
+            data = result.get("data", {})
+            if not result.get("ok"):
+                self.api_last_error = str(data.get("error", "Online service unavailable"))[:90]
+                continue
+            self.api_last_error = ""
+            if purpose == "profile":
+                profile = data.get("profile")
+                if profile:
+                    try:
+                        owned = json.loads(profile.get("cosmetics_json") or "[]")
+                        equipped = json.loads(profile.get("equipped_json") or "{}")
+                        local = self.settings.profile
+                        local.update({
+                            "rating": max(0, min(4000, int(profile["rating"]))),
+                            "rank": rank_name(profile["rating"]),
+                            "currency": max(0, int(profile["currency"])),
+                            "games_played": max(0, int(profile["games_played"])),
+                            "wins": max(0, int(profile["wins"])),
+                            "owned_cosmetics": [x for x in owned if x in COSMETIC_BY_ID] or local["owned_cosmetics"],
+                            "equipped_cosmetics": {slot: equipped.get(slot, local["equipped_cosmetics"].get(slot, "")) for slot in COSMETIC_SLOTS},
+                        })
+                        self.settings.save()
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        pass
+                else:
+                    self.api_profile_ready = False
+                    self._sync_profile()
+                if profile:
+                    self.api_profile_ready = True
+            elif purpose == "profile_sync":
+                self.api_profile_ready = True
+            elif purpose == "leaderboard":
+                self.api_data["leaderboard"] = data.get("players", [])
+            elif purpose == "news":
+                self.api_data["news"] = data.get("announcements", [])
+            elif purpose == "tournaments":
+                self.api_data["tournaments"] = data.get("tournaments", [])
+            elif purpose == "friends":
+                self.api_data["friends"] = data.get("friends", [])
+            elif purpose == "chat_history":
+                self.api_data["chat"] = data.get("messages", [])
+            elif purpose == "friend_add":
+                self.api_last_error = "FRIEND REQUEST SENT"
+                self._api_request(f"/api/friends?player_id={self.settings.profile['player_id']}", purpose="friends")
+            elif purpose == "tournament_join":
+                self.api_last_error = "TOURNAMENT ENTRY SAVED"
+            elif purpose == "store_purchase":
+                row = data.get("profile", {})
+                if row:
+                    local = self.settings.profile
+                    local["currency"] = max(0, int(row.get("currency", local["currency"])))
+                    local["owned_cosmetics"] = [x for x in row.get("owned_cosmetics", []) if x in COSMETIC_BY_ID]
+                    local["equipped_cosmetics"].update({k: v for k, v in row.get("equipped_cosmetics", {}).items() if k in COSMETIC_SLOTS and v in local["owned_cosmetics"]})
+                    self.settings.save()
+                    self.api_last_error = "PURCHASE / EQUIP COMPLETE"
+            elif purpose == "match_result":
+                self._api_request(f"/api/profile?id={self.settings.profile['player_id']}", purpose="profile")
+                self._api_request("/api/leaderboard?limit=6", purpose="leaderboard")
+            elif purpose == "chat":
+                pass
+
+    def _record_match_result(self):
+        if self.match_result_recorded or not self.world or self.world.mode != "multiplayer":
+            return
+        self.match_result_recorded = True
+        local = self.world.local_agent
+        if local is None:
+            return
+        ranked = True
+        won = self.world.winner_name == local.name
+        reward, delta = apply_match_result(self.settings.profile, won, local.score, ranked=ranked)
+        self.settings.profile["rank"] = rank_name(self.settings.profile["rating"])
+        self.settings.save()
+        self.audio.play("powerup", 0.6)
+        self.vfx.add_text(local.cx, local.y - 18, f"+{reward} CREDITS  {delta:+d} RATING", PALETTE["ui_gold"])
+        if IS_WEB:
+            self._api_request("/api/match/result", {
+                "player_id": self.settings.profile["player_id"],
+                "player_token": self.settings.profile["player_token"],
+                "username": self.settings.nickname,
+                "score": local.score,
+                "won": won,
+                "ranked": ranked,
+                "tournament_id": int(self.settings.profile.get("tournament_id", 0)),
+            }, purpose="match_result")
+            self._sync_profile()
+
+    def _send_menu_chat(self, text="", sticker=""):
+        clean = "".join(ch for ch in str(text) if ch.isprintable() and ch not in "<>\x7f")[:120].strip()
+        sticker = str(sticker)[:16]
+        if not clean and not sticker:
+            return
+        entry = {"username": self.settings.nickname, "message": clean or f"[{sticker}]", "sticker": sticker}
+        self.api_data["chat"].append(entry)
+        self.api_data["chat"] = self.api_data["chat"][-20:]
+        if IS_WEB:
+            self._api_request("/api/chat", {
+                "player_id": self.settings.profile["player_id"],
+                "player_token": self.settings.profile["player_token"],
+                "username": self.settings.nickname,
+                "room": "GLOBAL",
+                "message": clean or f"[{sticker}]",
+            }, purpose="chat")
+        self.chat_input = ""
+
+    def _send_room_chat(self, text="", sticker=""):
+        if not self.world:
+            return
+        clean = "".join(ch for ch in str(text) if ch.isprintable() and ch not in "<>\x7f")[:120].strip()
+        sticker = str(sticker)[:16]
+        if not clean and not sticker:
+            return
+        pkt = {"t": "chat", "text": clean, "sticker": sticker}
+        local = self.world.local_agent
+        pkt["name"] = local.name if local else self.settings.nickname
+        self.world.chat_messages.append({"name": pkt["name"], "text": clean, "sticker": sticker, "time": self.world.clock_time})
+        self.world.chat_messages = self.world.chat_messages[-30:]
+        if self.net.active:
+            self.net.send_packet(pkt)
+        self.chat_input = ""
 
     def _set_state(self, new_state):
         if self.state != new_state:
+            if self.state == "playing" and new_state != "playing":
+                self.chat_open = False
             self.state = new_state
             self.ui_anim_t = 0.0
             self.overlay_anim_t = 0.0
@@ -161,6 +335,7 @@ class LutuputuGame:
         c_idx = self.settings.color_idx % len(PLAYER_CHARACTERS)
         self.world.add_agent(0, self.settings.nickname, PLAYER_CHARACTERS[c_idx]["color"], lives=DEFAULT_SP_LIVES, char_idx=c_idx)
         self.was_match_over = False
+        self.match_result_recorded = False
         self._set_state("playing")
 
     def start_editor_test(self):
@@ -174,6 +349,7 @@ class LutuputuGame:
         ag = self.world.add_agent(0, self.settings.nickname, PLAYER_CHARACTERS[c_idx]["color"], lives=DEFAULT_SP_LIVES, char_idx=c_idx)
         ag.unlock_all_powers()
         self.was_match_over = False
+        self.match_result_recorded = False
         self._set_state("playing")
 
     def start_quick_skirmish(self):
@@ -201,6 +377,7 @@ class LutuputuGame:
                 lives=self.mp_lives, is_bot=True, char_idx=b_char,
             )
         self.was_match_over = False
+        self.match_result_recorded = False
         self._set_state("playing")
 
     def start_networked_match(self, payload):
@@ -242,6 +419,7 @@ class LutuputuGame:
             )
         self.lobby_return_sent = False
         self.was_match_over = False
+        self.match_result_recorded = False
         self._set_state("playing")
 
     def _draw_menu_backdrop(self, dt):
@@ -268,11 +446,6 @@ class LutuputuGame:
             pygame.draw.rect(self.canvas, (15, 19, 31), (bx, INTERNAL_H - bh, 28, bh))
 
         for em in self.menu_embers:
-            em[1] -= em[2] * dt
-            em[0] += math.sin(self.bg_time * 2.0 + em[1] * 0.05) * 8.0 * dt
-            if em[1] < -4:
-                em[1] = INTERNAL_H + 4
-                em[0] = random.uniform(0, INTERNAL_W)
             col = (0, 215, 255) if int(em[0]) % 2 == 0 else (255, 150, 50)
             self.canvas.fill(col, (int(em[0]), int(em[1]), int(em[3]), int(em[3])))
 
@@ -346,8 +519,12 @@ class LutuputuGame:
             "crawl_released": "crawl" in self.just_released_actions,
             "jump_pressed": "jump" in self.just_pressed_actions,
             "jump_released": "jump" in self.just_released_actions,
-            "jetpack": keys[kb["jetpack"]] or ((not self.touch.is_mobile_active()) and self.settings.mouse_aim and mbtns[2]),
+            "jetpack": keys[kb["jetpack"]],
+            "dash_pressed": "dash" in self.just_pressed_actions,
+            "grenade_pressed": "grenade" in self.just_pressed_actions,
+            "mine_pressed": "mine" in self.just_pressed_actions,
             "door_pressed": "door" in self.just_pressed_actions,
+            "door_held": bool(keys[kb["door"]]),
             "shield_pressed": "shield" in self.just_pressed_actions,
             "use_power": "power" in self.just_pressed_actions,
             "cycle_power": "cycle_power" in self.just_pressed_actions,
@@ -366,6 +543,7 @@ class LutuputuGame:
             inp["down"] = inp["down"] or t_inp["down"]
             inp["jump_pressed"] = inp["jump_pressed"] or t_inp["jump_pressed"]
             inp["jump_released"] = inp["jump_released"] or t_inp["jump_released"]
+            inp["dash_pressed"] = inp["dash_pressed"] or t_inp["dash_pressed"]
             inp["jetpack"] = inp["jetpack"] or t_inp["jetpack"]
             inp["shoot"] = inp["shoot"] or t_inp["shoot"]
             inp["crawl_pressed"] = inp["crawl_pressed"] or t_inp["crawl_pressed"]
@@ -374,6 +552,9 @@ class LutuputuGame:
             inp["use_power"] = inp["use_power"] or t_inp["use_power"]
             inp["cycle_power"] = inp["cycle_power"] or t_inp["cycle_power"]
             inp["next_gun"] = inp["next_gun"] or t_inp["next_gun"]
+            inp["grenade_pressed"] = inp["grenade_pressed"] or t_inp["grenade_pressed"]
+            inp["mine_pressed"] = inp["mine_pressed"] or t_inp["mine_pressed"]
+            inp["door_held"] = inp["door_held"] or t_inp["door_held"]
             if t_inp["aim_active"]:
                 inp["mouse_aim_active"] = True
                 inp["aim_angle"] = t_inp["aim_angle"]
@@ -381,8 +562,6 @@ class LutuputuGame:
         return inp
 
     def handle_events(self, mx, my):
-        self.just_pressed_actions.clear()
-        self.just_released_actions.clear()
         kb = self.settings.keybinds
         rev_kb = {}
         for act, code in kb.items():
@@ -435,6 +614,29 @@ class LutuputuGame:
                     self.awaiting_rebind_key = None
                 continue
 
+            if self.state == "profile" and ev.type == pygame.KEYDOWN and (self.friend_entry_active or self.chat_open):
+                target = "chat" if self.chat_open else "friend"
+                value = self.chat_input if target == "chat" else self.friend_entry
+                if ev.key == pygame.K_ESCAPE:
+                    self.chat_open = False
+                    self.friend_entry_active = False
+                elif ev.key == pygame.K_RETURN:
+                    if target == "chat":
+                        self._send_menu_chat(text=value)
+                    else:
+                        self._trigger_action("friend_add")
+                elif ev.key == pygame.K_BACKSPACE:
+                    if target == "chat":
+                        self.chat_input = value[:-1]
+                    else:
+                        self.friend_entry = value[:-1]
+                elif ev.unicode and ev.unicode.isprintable():
+                    if target == "chat" and len(value) < 120:
+                        self.chat_input += ev.unicode
+                    elif target == "friend" and (ev.unicode.isalnum() or ev.unicode in "_-") and len(value) < 48:
+                        self.friend_entry += ev.unicode
+                continue
+
             if self.state == "mp_menu" and self.editing_nick and ev.type == pygame.KEYDOWN:
                 if ev.key in (pygame.K_RETURN, pygame.K_ESCAPE):
                     self.editing_nick = False
@@ -473,6 +675,23 @@ class LutuputuGame:
 
             if self.state == "playing":
                 if ev.type == pygame.KEYDOWN:
+                    if self.chat_open:
+                        if ev.key in (pygame.K_ESCAPE, pygame.K_t):
+                            self.chat_open = False
+                        elif ev.key == pygame.K_RETURN:
+                            self._send_room_chat(text=self.chat_input)
+                        elif ev.key == pygame.K_BACKSPACE:
+                            self.chat_input = self.chat_input[:-1]
+                        elif ev.unicode and ev.unicode.isprintable() and len(self.chat_input) < 120:
+                            self.chat_input += ev.unicode
+                        continue
+                    if ev.key == pygame.K_t:
+                        self.chat_open = True
+                        self.chat_input = ""
+                        continue
+                    if pygame.K_F1 <= ev.key <= pygame.K_F8:
+                        self._send_room_chat(sticker=STICKERS[ev.key - pygame.K_F1])
+                        continue
                     if ev.key == pygame.K_ESCAPE:
                         if self.world and self.world.mode == "editor_test":
                             self._set_state("editor")
@@ -493,11 +712,27 @@ class LutuputuGame:
                     for act in rev_kb.get(ev.key, []):
                         self.just_released_actions.add(act)
                 elif ev.type == pygame.MOUSEWHEEL and self.world and self.world.local_agent:
-                    self.world.local_agent.cycle_weapon(1 if ev.y > 0 else -1)
+                    self.world.local_agent.cycle_power(1 if ev.y > 0 else -1)
+                    self.audio.play("menu_move")
+                elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 3:
+                    self.just_pressed_actions.add("dash")
                 elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
                     cmx, cmy = self._screen_to_canvas(ev.pos)
                     if self.world and self.world.match_over and self.ui_click_guard <= 0:
                         self._handle_ui_click(cmx, cmy)
+                continue
+
+            if self.state == "profile" and ev.type == pygame.KEYDOWN and ev.key == pygame.K_t:
+                self.profile_tab = "social"
+                self.chat_open = True
+                self.friend_entry_active = False
+                continue
+
+            if self.state == "main_menu" and ev.type == pygame.KEYDOWN and ev.key == pygame.K_t:
+                self.profile_tab = "social"
+                self._set_state("profile")
+                self.chat_open = True
+                self.friend_entry_active = False
                 continue
 
             if ev.type == pygame.KEYDOWN:
@@ -542,6 +777,11 @@ class LutuputuGame:
         elif self.state in ("sp_select", "mp_menu"):
             self._set_state("start_menu")
             self.menu_cursor = 0
+        elif self.state == "profile":
+            self.friend_entry_active = False
+            self.chat_open = False
+            self._set_state("main_menu")
+            self.menu_cursor = 0
         elif self.state in ("mp_join", "mp_lobby"):
             self.net.leave_room()
             self._set_state("mp_menu")
@@ -560,6 +800,83 @@ class LutuputuGame:
             self.prev_state_for_options = self.state
             self._set_state("options")
             self.awaiting_rebind_key = None
+        elif action == "goto_profile":
+            self.profile_tab = "character"
+            self.friend_entry_active = False
+            self._set_state("profile")
+            self.menu_cursor = 0
+            self._refresh_hq()
+        elif action == "goto_social":
+            self.profile_tab = "social"
+            self.friend_entry_active = False
+            self._set_state("profile")
+            self.menu_cursor = 0
+            self._refresh_hq()
+        elif action.startswith("hq_tab_"):
+            self.profile_tab = action[len("hq_tab_"):]
+            self.menu_cursor = 0
+            self._refresh_hq()
+        elif action == "profile_slot_prev":
+            self.profile_slot_idx = (self.profile_slot_idx - 1) % len(COSMETIC_SLOTS)
+            self.profile_item_idx = 0
+        elif action == "profile_slot_next":
+            self.profile_slot_idx = (self.profile_slot_idx + 1) % len(COSMETIC_SLOTS)
+            self.profile_item_idx = 0
+        elif action == "profile_item_prev":
+            self.profile_item_idx = (self.profile_item_idx - 1) % 25
+        elif action == "profile_item_next":
+            self.profile_item_idx = (self.profile_item_idx + 1) % 25
+        elif action == "profile_buy_equip":
+            slot = COSMETIC_SLOTS[self.profile_slot_idx]
+            item = [x for x in COSMETIC_CATALOG if x["slot"] == slot][self.profile_item_idx]
+            profile = self.settings.profile
+            if IS_WEB:
+                self._api_request("/api/store/purchase", {"player_id": profile["player_id"], "player_token": profile["player_token"], "item_id": item["id"]}, purpose="store_purchase")
+                return
+            if item["id"] in profile["owned_cosmetics"]:
+                profile["equipped_cosmetics"][slot] = item["id"]
+            elif profile["currency"] >= item["price"]:
+                profile["currency"] -= item["price"]
+                profile["owned_cosmetics"].append(item["id"])
+                profile["equipped_cosmetics"][slot] = item["id"]
+            else:
+                self.api_last_error = "NOT ENOUGH CREDITS"
+                return
+            self.settings.save()
+            self._sync_profile()
+        elif action == "friend_focus":
+            self.friend_entry_active = True
+            self.chat_open = False
+        elif action == "friend_add":
+            friend_id = "".join(ch for ch in self.friend_entry if ch.isalnum() or ch in "_-")[:48]
+            if len(friend_id) < 16 or friend_id == self.settings.profile["player_id"]:
+                self.api_last_error = "ENTER ANOTHER PLAYER ID (16-48 CHARS)"
+            elif not IS_WEB:
+                self.api_last_error = "FRIENDS NEED THE WEB BUILD"
+            else:
+                self._api_request("/api/friends", {"player_id": self.settings.profile["player_id"], "player_token": self.settings.profile["player_token"], "friend_id": friend_id}, purpose="friend_add")
+                self.friend_entry_active = False
+        elif action.startswith("friend_accept_"):
+            friend_id = action[len("friend_accept_"):]
+            self._api_request("/api/friends/accept", {"player_id": self.settings.profile["player_id"], "player_token": self.settings.profile["player_token"], "friend_id": friend_id}, purpose="friends")
+        elif action == "tournament_join":
+            tournaments = self.api_data.get("tournaments", [])
+            if tournaments and IS_WEB:
+                tid = int(tournaments[0].get("id", 0))
+                self.settings.profile["tournament_id"] = tid
+                self.settings.save()
+                self._api_request("/api/tournaments/join", {"player_id": self.settings.profile["player_id"], "player_token": self.settings.profile["player_token"], "tournament_id": tid}, purpose="tournament_join")
+            else:
+                self.api_last_error = "NO OPEN TOURNAMENTS"
+        elif action == "profile_refresh":
+            self._refresh_hq()
+        elif action.startswith("send_sticker_"):
+            self._send_menu_chat(sticker=STICKERS[int(action.rsplit("_", 1)[-1]) % len(STICKERS)])
+        elif action == "send_menu_chat":
+            self._send_menu_chat(text=self.chat_input)
+        elif action == "chat_toggle":
+            self.chat_open = not self.chat_open
+            self.friend_entry_active = False
         elif action == "goto_touch_editor":
             self._set_state("touch_editor")
         elif action == "exit_game":
@@ -789,7 +1106,14 @@ class LutuputuGame:
 
     def update(self, dt, mx, my):
         self._last_dt = dt
+        self._poll_api()
         self.bg_time += dt
+        for ember in self.menu_embers:
+            ember[1] -= ember[2] * dt
+            ember[0] += math.sin(self.bg_time * 2.0 + ember[1] * 0.05) * 8.0 * dt
+            if ember[1] < -4:
+                ember[1] = INTERNAL_H + 4
+                ember[0] = random.uniform(0, INTERNAL_W)
         self.ui_anim_t = min(2.0, self.ui_anim_t + dt)
         self.overlay_anim_t = min(2.0, self.overlay_anim_t + dt)
         if self.ui_click_guard > 0:
@@ -799,6 +1123,10 @@ class LutuputuGame:
             self.exit_banner_timer = max(0.0, self.exit_banner_timer - dt)
         if self.mouse_world_moved_timer > 0:
             self.mouse_world_moved_timer = max(0.0, self.mouse_world_moved_timer - dt)
+        self.api_refresh_timer += dt
+        if self.api_refresh_timer >= 30.0 and self.state in ("main_menu", "profile"):
+            self.api_refresh_timer = 0.0
+            self._refresh_hq()
 
         if self.state == "mp_lobby":
             self.net.update_lobby(dt)
@@ -817,20 +1145,12 @@ class LutuputuGame:
                 self.menu_cursor = 0
                 return
 
-            if dt > 0.021:
-                half = dt * 0.5
-                self.world.update(half, inp)
-                inp2 = dict(
-                    inp, jump_pressed=False, jump_released=False, crawl_pressed=False, crawl_released=False,
-                    door_pressed=False, shield_pressed=False, use_power=False, cycle_power=False, next_gun=False,
-                )
-                self.world.update(half, inp2)
-            else:
-                self.world.update(dt, inp)
+            self.world.update(dt, inp)
 
             if self.world.match_over and not self.was_match_over:
                 self.was_match_over = True
                 self.overlay_anim_t = 0.0
+                self._record_match_result()
 
             if self.world.mode == "multiplayer" and self.net.active:
                 self.net.sync_world(dt, self.world)
@@ -845,12 +1165,14 @@ class LutuputuGame:
                     self._set_state("mp_lobby")
                     return
 
-    def draw(self, mx, my):
+    def draw(self, mx, my, render_alpha=1.0):
         self.assets.begin_text_frame()
         self.touch.begin_frame()
 
         if self.state == "main_menu":
             self._draw_main_menu(mx, my)
+        elif self.state == "profile":
+            self._draw_profile_menu(mx, my)
         elif self.state == "start_menu":
             self._draw_start_submenu(mx, my)
         elif self.state == "options":
@@ -868,9 +1190,10 @@ class LutuputuGame:
         elif self.state == "editor":
             self.editor.draw(self.canvas, mx, my)
         elif self.state in ("playing", "paused") and self.world:
-            self.world.draw(self.canvas)
+            self.world.draw(self.canvas, render_alpha if self.state == "playing" else 1.0)
             if self.state == "playing" and not self.world.match_over:
                 self.touch.draw_gameplay_hud(self.canvas, self.assets, self.world)
+                self._draw_chat_overlay()
             if self.world.match_over:
                 self._draw_match_over_overlay(mx, my)
             elif self.state == "paused":
@@ -900,6 +1223,29 @@ class LutuputuGame:
             self.assets.draw_custom_cursor(self.screen, in_gameplay=in_live_combat, recoil=recoil)
 
         pygame.display.flip()
+
+    def _draw_chat_overlay(self):
+        if not self.world:
+            return
+        messages = self.world.chat_messages[-4:]
+        if messages:
+            panel = pygame.Rect(7, 78, 170, 14 * min(4, len(messages)) + 8)
+            shade = pygame.Surface(panel.size, pygame.SRCALPHA)
+            shade.fill((7, 10, 18, 170))
+            self.canvas.blit(shade, panel.topleft)
+            for i, msg in enumerate(messages):
+                name = str(msg.get("name", "AGENT"))[:8]
+                text_value = str(msg.get("text", ""))[:18]
+                sticker = str(msg.get("sticker", ""))[:10]
+                shown = f"[{sticker}]" if sticker else text_value
+                self.assets.draw_text(self.canvas, f"{name}: {shown}", 11, panel.y + 5 + i * 14, PALETTE["ui_gold"] if sticker else PALETTE["white"], size="sm")
+        if self.chat_open:
+            y = INTERNAL_H - 29
+            pygame.draw.rect(self.canvas, (8, 12, 22), (10, y, INTERNAL_W - 20, 23), border_radius=3)
+            pygame.draw.rect(self.canvas, PALETTE["ui_accent"], (10, y, INTERNAL_W - 20, 23), 1, border_radius=3)
+            label = f"CHAT › {self.chat_input or 'type a message'}"
+            self.assets.draw_text(self.canvas, label[:70], 17, y + 11, PALETTE["white"], size="sm")
+            self.assets.draw_text(self.canvas, "ENTER SEND  |  ESC CLOSE  |  F1-F8 STICKERS", INTERNAL_W - 12, y - 8, PALETTE["ui_accent"], size="sm", right=True)
 
     def _draw_title_header(self):
         p = self._ui_ease(0.0, 0.24)
@@ -936,20 +1282,45 @@ class LutuputuGame:
         self._draw_title_header()
         self.ui_buttons = []
         items = [
+            ("AGENT HQ", "goto_profile", PALETTE["ui_purple"]),
             ("START", "goto_start", PALETTE["ui_accent"]),
             ("OPTIONS", "goto_options", PALETTE["ui_gold"]),
             ("EXIT", "exit_game", PALETTE["ui_red"]),
         ]
         for idx, (lbl, act, col) in enumerate(items):
-            r = pygame.Rect(INTERNAL_W // 2 - 90, 82 + idx * 36, 180, 28)
+            r = pygame.Rect(35, 77 + idx * 31, 180, 25)
             self._draw_button(r, lbl, selected=(self.menu_cursor == idx), accent=col, mx=mx, my=my, anim_idx=idx)
             self.ui_buttons.append((r, act))
+
+        news_rect = pygame.Rect(234, 72, 216, 101)
+        pygame.draw.rect(self.canvas, (13, 19, 32), news_rect, border_radius=4)
+        pygame.draw.rect(self.canvas, PALETTE["ui_border"], news_rect, 1, border_radius=4)
+        self.assets.draw_text(self.canvas, "NEWS / ANNOUNCEMENTS", news_rect.centerx, news_rect.y + 10, PALETTE["ui_gold"], size="sm", center=True)
+        news = self.api_data["news"] or [{"title": "FIELD REPORT", "body": msg} for msg in NEWS]
+        for idx, item in enumerate(news[:3]):
+            title = str(item.get("title", "UPDATE"))[:28]
+            body = str(item.get("body", ""))
+            self.assets.draw_text(self.canvas, title, news_rect.x + 8, news_rect.y + 28 + idx * 22, PALETTE["ui_accent"], size="sm")
+            self.assets.draw_text(self.canvas, body[:35], news_rect.x + 8, news_rect.y + 38 + idx * 22, PALETTE["muted"], size="sm")
+
+        social_rect = pygame.Rect(234, 180, 216, 40)
+        pygame.draw.rect(self.canvas, (13, 19, 32), social_rect, border_radius=4)
+        pygame.draw.rect(self.canvas, (72, 106, 147), social_rect, 1, border_radius=4)
+        profile = self.settings.profile
+        self.assets.draw_text(self.canvas, f"{profile['rank']}  {profile['rating']} RP  |  {profile['currency']} C", social_rect.x + 8, social_rect.y + 9, PALETTE["ui_green"], size="sm")
+        friend_count = len(self.api_data["friends"] or profile.get("friends", []))
+        latest = (self.api_data["chat"] or [{}])[-1]
+        chat_preview = str(latest.get("message", "T = GLOBAL CHAT  |  F1-F8 = STICKERS"))
+        self.assets.draw_text(self.canvas, f"FRIENDS {friend_count}  |  {chat_preview[:29]}", social_rect.x + 8, social_rect.y + 25, PALETTE["muted"], size="sm")
+        open_social = pygame.Rect(234, 221, 216, 19)
+        self._draw_button(open_social, "FRIENDS / CHAT / SHOP", accent=PALETTE["ui_purple"], mx=mx, my=my, text_size="sm")
+        self.ui_buttons.append((open_social, "goto_social"))
 
         self._draw_top_fullscreen_btn(mx, my)
 
         self.assets.draw_text(
             self.canvas,
-            "JUNGLE * SEA * CITY | 8 HEROES | JETPACK | 9 GUNS | 10 POWERS | PC & PHONE",
+            "100 COSMETICS  |  11 MODES  |  CROSS-DEVICE ROOMS  |  PC & PHONE",
             INTERNAL_W // 2,
             234,
             PALETTE["muted"],
@@ -968,6 +1339,134 @@ class LutuputuGame:
                 size="sm",
                 center=True,
             )
+
+    def _draw_profile_menu(self, mx, my):
+        self._draw_menu_backdrop(1.0 / 60.0)
+        self.assets.draw_text(self.canvas, "AGENT HEADQUARTERS", INTERNAL_W // 2, 16, PALETTE["ui_accent"], size="lg", center=True)
+        self.ui_buttons = []
+        tabs = [("CHARACTER", "character"), ("SOCIAL", "social"), ("NEWS / RANK", "news")]
+        for i, (label, tab) in enumerate(tabs):
+            rect = pygame.Rect(26 + i * 145, 31, 137, 21)
+            self._draw_button(rect, label, selected=(self.profile_tab == tab), accent=PALETTE["ui_purple"] if tab == "social" else PALETTE["ui_accent"], mx=mx, my=my, text_size="sm", anim_idx=i)
+            self.ui_buttons.append((rect, f"hq_tab_{tab}"))
+        profile = self.settings.profile
+        self.assets.draw_text(self.canvas, f"{self.settings.nickname}  |  {profile['rank']} {profile['rating']} RP  |  {profile['currency']} CREDITS", INTERNAL_W // 2, 59, PALETTE["ui_gold"], size="sm", center=True)
+
+        if self.profile_tab == "character":
+            left = pygame.Rect(24, 75, 152, 143)
+            right = pygame.Rect(186, 75, 270, 143)
+            for panel in (left, right):
+                pygame.draw.rect(self.canvas, (13, 19, 32), panel, border_radius=4)
+                pygame.draw.rect(self.canvas, PALETTE["ui_border"], panel, 1, border_radius=4)
+            pack = self.assets.get_agent_frames(self.settings.color_idx)
+            sprite = pack["r"]["idle"][0]
+            self.canvas.blit(sprite, (left.centerx - sprite.get_width() // 2, left.y + 28))
+            self.assets.draw_text(self.canvas, "LOADOUT PREVIEW", left.centerx, left.y + 13, PALETTE["muted"], size="sm", center=True)
+            for i, slot in enumerate(COSMETIC_SLOTS):
+                item_id = profile["equipped_cosmetics"].get(slot, "")
+                color = COSMETIC_BY_ID.get(item_id, {}).get("color", PALETTE["muted"])
+                rect = pygame.Rect(left.x + 12 + i * 34, left.y + 102, 27, 20)
+                pygame.draw.rect(self.canvas, color, rect)
+                self.assets.draw_text(self.canvas, slot[:1].upper(), rect.centerx, rect.centery, (10, 12, 20), size="sm", center=True)
+            self.assets.draw_text(self.canvas, f"OWNED: {len(profile['owned_cosmetics'])}/100", left.centerx, left.y + 132, PALETTE["ui_green"], size="sm", center=True)
+
+            slot = COSMETIC_SLOTS[self.profile_slot_idx]
+            items = [item for item in COSMETIC_CATALOG if item["slot"] == slot]
+            selected = items[self.profile_item_idx % len(items)]
+            owned = selected["id"] in profile["owned_cosmetics"]
+            self.assets.draw_text(self.canvas, "PICK A COSMETIC SLOT AND ITEM", right.centerx, right.y + 13, PALETTE["muted"], size="sm", center=True)
+            prev_slot = pygame.Rect(right.x + 10, right.y + 26, 62, 21)
+            next_slot = pygame.Rect(right.right - 72, right.y + 26, 62, 21)
+            self._draw_button(prev_slot, "< SLOT", accent=PALETTE["ui_accent"], mx=mx, my=my, text_size="sm")
+            self._draw_button(next_slot, "SLOT >", accent=PALETTE["ui_accent"], mx=mx, my=my, text_size="sm")
+            self.ui_buttons.extend([(prev_slot, "profile_slot_prev"), (next_slot, "profile_slot_next")])
+            self.assets.draw_text(self.canvas, slot.upper(), right.centerx, right.y + 36, PALETTE["ui_gold"], size="sm", center=True)
+            card = pygame.Rect(right.x + 16, right.y + 56, right.w - 32, 45)
+            pygame.draw.rect(self.canvas, (22, 30, 48), card, border_radius=3)
+            pygame.draw.rect(self.canvas, selected["color"], (card.x + 7, card.y + 8, 28, 28))
+            self.assets.draw_text(self.canvas, selected["name"], card.x + 43, card.y + 13, PALETTE["white"], size="sm")
+            self.assets.draw_text(self.canvas, f"{self.profile_item_idx + 1}/25  |  {'OWNED' if owned else str(selected['price']) + ' C'}", card.x + 43, card.y + 29, PALETTE["ui_green"] if owned else PALETTE["ui_gold"], size="sm")
+            r_prev = pygame.Rect(right.x + 16, right.y + 111, 59, 22)
+            r_use = pygame.Rect(right.x + 82, right.y + 111, 104, 22)
+            r_next = pygame.Rect(right.x + 193, right.y + 111, 59, 22)
+            self._draw_button(r_prev, "< ITEM", accent=PALETTE["ui_accent"], mx=mx, my=my, text_size="sm")
+            self._draw_button(r_use, "EQUIP" if owned else "BUY / EQUIP", accent=PALETTE["ui_green"], mx=mx, my=my, text_size="sm")
+            self._draw_button(r_next, "ITEM >", accent=PALETTE["ui_accent"], mx=mx, my=my, text_size="sm")
+            self.ui_buttons.extend([(r_prev, "profile_item_prev"), (r_use, "profile_buy_equip"), (r_next, "profile_item_next")])
+        elif self.profile_tab == "social":
+            chat_panel = pygame.Rect(20, 75, 236, 145)
+            friend_panel = pygame.Rect(264, 75, 196, 145)
+            for panel in (chat_panel, friend_panel):
+                pygame.draw.rect(self.canvas, (13, 19, 32), panel, border_radius=4)
+                pygame.draw.rect(self.canvas, PALETTE["ui_border"], panel, 1, border_radius=4)
+            self.assets.draw_text(self.canvas, "GLOBAL LOBBY CHAT", chat_panel.centerx, chat_panel.y + 11, PALETTE["ui_purple"], size="sm", center=True)
+            messages = self.api_data["chat"] or [{"username": "SYSTEM", "message": "Welcome agents. Keep it friendly."}]
+            for i, message in enumerate(messages[-4:]):
+                name = str(message.get("username", "AGENT"))[:10]
+                body = str(message.get("message", ""))[:27]
+                self.assets.draw_text(self.canvas, f"{name}: {body}", chat_panel.x + 8, chat_panel.y + 29 + i * 15, PALETTE["white"] if i else PALETTE["ui_green"], size="sm")
+            entry = pygame.Rect(chat_panel.x + 7, chat_panel.y + 94, 153, 21)
+            pygame.draw.rect(self.canvas, (24, 31, 49), entry)
+            pygame.draw.rect(self.canvas, PALETTE["ui_accent"] if self.chat_open else PALETTE["ui_border"], entry, 1)
+            self.assets.draw_text(self.canvas, (self.chat_input or "type here, press Enter")[:24], entry.x + 4, entry.centery, PALETTE["white"] if self.chat_input else PALETTE["muted"], size="sm")
+            self.ui_buttons.append((entry, "chat_toggle"))
+            send = pygame.Rect(chat_panel.x + 165, chat_panel.y + 94, 63, 21)
+            self._draw_button(send, "SEND", accent=PALETTE["ui_green"], mx=mx, my=my, text_size="sm")
+            self.ui_buttons.append((send, "send_menu_chat"))
+            for i in range(4):
+                rect = pygame.Rect(chat_panel.x + 8 + i * 55, chat_panel.y + 119, 50, 18)
+                self._draw_button(rect, STICKERS[i], accent=PALETTE["ui_gold"], mx=mx, my=my, text_size="sm")
+                self.ui_buttons.append((rect, f"send_sticker_{i}"))
+
+            self.assets.draw_text(self.canvas, "FRIENDS", friend_panel.centerx, friend_panel.y + 11, PALETTE["ui_accent"], size="sm", center=True)
+            id_box = pygame.Rect(friend_panel.x + 7, friend_panel.y + 25, friend_panel.w - 14, 19)
+            pygame.draw.rect(self.canvas, (24, 31, 49), id_box)
+            pygame.draw.rect(self.canvas, PALETTE["ui_accent"] if self.friend_entry_active else PALETTE["ui_border"], id_box, 1)
+            self.assets.draw_text(self.canvas, (self.friend_entry or "friend ID")[:22], id_box.x + 4, id_box.centery, PALETTE["white"] if self.friend_entry else PALETTE["muted"], size="sm")
+            focus = pygame.Rect(friend_panel.x + 7, friend_panel.y + 49, 87, 19)
+            add = pygame.Rect(friend_panel.x + 101, friend_panel.y + 49, 88, 19)
+            self._draw_button(focus, "ENTER ID", accent=PALETTE["ui_accent"], mx=mx, my=my, text_size="sm")
+            self._draw_button(add, "ADD FRIEND", accent=PALETTE["ui_green"], mx=mx, my=my, text_size="sm")
+            self.ui_buttons.extend([(focus, "friend_focus"), (add, "friend_add")])
+            friends = self.api_data["friends"] or [{"username": n, "status": "local"} for n in profile.get("friends", [])]
+            for i, friend in enumerate(friends[:3]):
+                name = str(friend.get("username", friend.get("player_id", "AGENT")))[:15]
+                status = str(friend.get("status", "friend")).upper()[:8]
+                self.assets.draw_text(self.canvas, f"{name}  {status}", friend_panel.x + 9, friend_panel.y + 78 + i * 15, PALETTE["ui_green"] if status == "ACCEPTED" else PALETTE["muted"], size="sm")
+                if friend.get("direction") == "incoming" and status == "PENDING":
+                    accept = pygame.Rect(friend_panel.right - 59, friend_panel.y + 72 + i * 15, 52, 13)
+                    self._draw_button(accept, "ACCEPT", accent=PALETTE["ui_green"], mx=mx, my=my, text_size="sm")
+                    self.ui_buttons.append((accept, f"friend_accept_{friend.get('player_id', '')}"))
+        else:
+            left = pygame.Rect(20, 75, 218, 145)
+            right = pygame.Rect(246, 75, 214, 145)
+            for panel in (left, right):
+                pygame.draw.rect(self.canvas, (13, 19, 32), panel, border_radius=4)
+                pygame.draw.rect(self.canvas, PALETTE["ui_border"], panel, 1, border_radius=4)
+            self.assets.draw_text(self.canvas, "FIELD NEWS", left.centerx, left.y + 12, PALETTE["ui_gold"], size="sm", center=True)
+            news = self.api_data["news"] or [{"title": "UPDATE", "body": msg} for msg in NEWS]
+            for i, item in enumerate(news[:4]):
+                self.assets.draw_text(self.canvas, str(item.get("title", "UPDATE"))[:26], left.x + 8, left.y + 31 + i * 28, PALETTE["ui_accent"], size="sm")
+                self.assets.draw_text(self.canvas, str(item.get("body", ""))[:32], left.x + 8, left.y + 43 + i * 28, PALETTE["muted"], size="sm")
+            self.assets.draw_text(self.canvas, "RANKED LEADERS", right.centerx, right.y + 12, PALETTE["ui_accent"], size="sm", center=True)
+            leaders = self.api_data["leaderboard"] or [{"username": self.settings.nickname, "rating": profile["rating"]}]
+            for i, row in enumerate(leaders[:4]):
+                self.assets.draw_text(self.canvas, f"{i+1}. {str(row.get('username','AGENT'))[:12]}", right.x + 9, right.y + 31 + i * 16, PALETTE["white"], size="sm")
+                self.assets.draw_text(self.canvas, f"{int(row.get('rating',1000))} RP", right.right - 8, right.y + 31 + i * 16, PALETTE["ui_gold"], size="sm", right=True)
+            tournaments = self.api_data["tournaments"]
+            tournament = tournaments[0] if tournaments else {"title": "NO OPEN TOURNAMENT"}
+            self.assets.draw_text(self.canvas, str(tournament.get("title", "ARENA CUP"))[:25], right.x + 8, right.y + 101, PALETTE["ui_purple"], size="sm")
+            join = pygame.Rect(right.x + 8, right.y + 117, right.w - 16, 20)
+            self._draw_button(join, "JOIN TOURNAMENT", accent=PALETTE["ui_green"], mx=mx, my=my, text_size="sm")
+            self.ui_buttons.append((join, "tournament_join"))
+
+        back = pygame.Rect(24, 230, 110, 23)
+        refresh = pygame.Rect(INTERNAL_W - 134, 230, 110, 23)
+        self._draw_button(back, "MAIN MENU", accent=PALETTE["ui_red"], mx=mx, my=my, text_size="sm")
+        self._draw_button(refresh, "REFRESH", accent=PALETTE["ui_accent"], mx=mx, my=my, text_size="sm")
+        self.ui_buttons.extend([(back, "back"), (refresh, "profile_refresh")])
+        footer = self.api_last_error or ("Online account connected" if IS_WEB and self.api_profile_ready else "Web account sync is available in browser")
+        self.assets.draw_text(self.canvas, footer[:72], INTERNAL_W // 2, 260, PALETTE["muted"], size="sm", center=True)
 
     def _draw_start_submenu(self, mx, my):
         self._draw_menu_backdrop(1.0 / 60.0)
@@ -1412,19 +1911,31 @@ class LutuputuGame:
                 raw_dt = now - last_t
                 last_t = now
             else:
-                raw_dt = self.clock.tick(FPS) / 1000.0
+                # Keep rendering uncapped; only the simulation uses FIXED_DT.
+                raw_dt = self.clock.tick() / 1000.0
 
             if raw_dt > 0.001:
-                inst_fps = min(240.0, 1.0 / raw_dt)
+                inst_fps = 1.0 / raw_dt
                 self.fps_ema = self.fps_ema * 0.90 + inst_fps * 0.10
-            dt = max(0.002, min(0.045, raw_dt))
+            steps, self.sim_accumulator = consume_fixed_steps(self.sim_accumulator, raw_dt, FIXED_DT)
 
             mx, my = self._screen_to_canvas(pygame.mouse.get_pos())
             self.handle_events(mx, my)
             if not self.running:
                 break
-            self.update(dt, mx, my)
-            self.draw(mx, my)
+            updated = False
+            for _ in range(steps):
+                self.update(FIXED_DT, mx, my)
+                updated = True
+                # KEYDOWN/KEYUP edges are applied once even when one render frame
+                # has several fixed simulation steps.
+                self.just_pressed_actions.clear()
+                self.just_released_actions.clear()
+                if not self.running:
+                    break
+            if not updated:
+                self._last_dt = FIXED_DT
+            self.draw(mx, my, min(1.0, self.sim_accumulator / FIXED_DT))
             await asyncio.sleep(0)
         self.net.leave_room()
         pygame.quit()

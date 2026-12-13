@@ -18,6 +18,8 @@ JS_MOBILE_AND_FS_BRIDGE = r"""
         v: 2,
         seenTouch: false,
         touches: [],
+        pointers: {},
+        pointerMode: false,
         fsRects: [],
 
         detectMobile: function() {
@@ -100,14 +102,48 @@ JS_MOBILE_AND_FS_BRIDGE = r"""
         },
 
         getTouchesJson: function() {
+            if (this.pointerMode) {
+                var active = [];
+                for (var id in this.pointers) {
+                    if (!Object.prototype.hasOwnProperty.call(this.pointers, id)) continue;
+                    var p = this.pointers[id];
+                    active.push([id, p[0], p[1]]);
+                }
+                return JSON.stringify(active);
+            }
             if (!this.touches || this.touches.length === 0) return "[]";
             return JSON.stringify(this.touches);
         }
     };
 
+    function trackPointer(ev, ending) {
+        if (ev.pointerType !== "touch") return;
+        plat.pointerMode = true;
+        plat.seenTouch = true;
+        if (ev.cancelable) ev.preventDefault();
+        if (ending) {
+            delete plat.pointers[ev.pointerId];
+            return;
+        }
+        var pt = plat._normPoint(ev.clientX, ev.clientY);
+        plat.pointers[ev.pointerId] = [Math.round(pt[0] * 10000) / 10000, Math.round(pt[1] * 10000) / 10000];
+    }
+
+    window.addEventListener("pointerdown", function(ev) {
+        trackPointer(ev, false);
+        if (ev.pointerType === "touch") {
+            var c = document.getElementById("canvas");
+            try { if (c && c.setPointerCapture) c.setPointerCapture(ev.pointerId); } catch(e) {}
+            plat._checkFsGesture(ev.clientX, ev.clientY);
+        }
+    }, { passive: false });
+    window.addEventListener("pointermove", function(ev) { trackPointer(ev, false); }, { passive: false });
+    window.addEventListener("pointerup", function(ev) { trackPointer(ev, true); }, { passive: false });
+    window.addEventListener("pointercancel", function(ev) { trackPointer(ev, true); }, { passive: false });
+
     window.addEventListener("touchstart", function(ev) {
         plat._syncTouches(ev);
-        if (ev.changedTouches && ev.changedTouches.length > 0) {
+        if (!plat.pointerMode && ev.changedTouches && ev.changedTouches.length > 0) {
             var ct = ev.changedTouches[0];
             plat._checkFsGesture(ct.clientX, ct.clientY);
         }
@@ -138,6 +174,9 @@ class MobileTouchController:
         "door": (255, 215, 68),
         "power": (205, 110, 255),
         "weapon": (255, 200, 95),
+        "dash": (0, 255, 210),
+        "grenade": (255, 165, 65),
+        "mine": (235, 90, 110),
     }
 
     def __init__(self, settings):
@@ -268,14 +307,18 @@ class MobileTouchController:
             "down": False,
             "jump_pressed": False,
             "jump_released": False,
+            "dash_pressed": False,
             "jetpack": False,
             "shoot": False,
             "crawl_pressed": False,
             "shield_pressed": False,
             "door_pressed": False,
+            "door_held": False,
             "use_power": False,
             "cycle_power": False,
             "next_gun": False,
+            "grenade_pressed": False,
+            "mine_pressed": False,
             "aim_active": False,
             "aim_angle": self.aim_angle,
         }
@@ -313,7 +356,7 @@ class MobileTouchController:
         wep_hud_rect = pygame.Rect(4, INTERNAL_H - 28, 106, 24)
         pwr_hud_rect = pygame.Rect(112, INTERNAL_H - 28, 116, 24)
 
-        action_keys = ("jetpack", "jump", "fire", "shield", "crawl", "door", "power", "weapon")
+        action_keys = ("jetpack", "jump", "fire", "shield", "crawl", "door", "power", "weapon", "dash", "grenade", "mine")
 
         # Assign newly pressed fingers!
         for fid in new_fids:
@@ -355,6 +398,12 @@ class MobileTouchController:
                     out["use_power"] = True
                 elif hit_btn == "weapon":
                     out["next_gun"] = True
+                elif hit_btn == "dash":
+                    out["dash_pressed"] = True
+                elif hit_btn == "grenade":
+                    out["grenade_pressed"] = True
+                elif hit_btn == "mine":
+                    out["mine_pressed"] = True
                 continue
 
             # Check Move Joystick vs Aim/Fire Joystick
@@ -414,6 +463,8 @@ class MobileTouchController:
 
         if "jetpack" in self.held_buttons:
             out["jetpack"] = True
+        if "door" in self.held_buttons:
+            out["door_held"] = True
         if "fire" in self.held_buttons:
             out["shoot"] = True
             if self.aim_active:

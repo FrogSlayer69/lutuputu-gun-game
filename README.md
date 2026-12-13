@@ -1,51 +1,42 @@
-# LUTUPUTU GUN GAME
+# Lutuputu Gun Game
 
-**Contra x Mission: Impossible III (2006 Java Game) x Mini Militia** — built in **Pygame (`pygame-ce`)** with **DaFluffyPotato-style pixel effects** and compiled to WebAssembly via **Pygbag** for ultra-low-latency browser & desktop play!
+Lutuputu is one Pygame (`pygame-ce`) game codebase. [`main.py`](main.py) is the canonical game source for desktop and Pygbag web builds. Cloudflare Worker code in [`cloudflare/worker.mjs`](cloudflare/worker.mjs) provides room coordination and online profile services; it is a backend, not a second game implementation. GitHub Actions builds the web game from `main.py` and publishes it to GitHub Pages.
 
-## Key Features
+## Run locally
 
-- **Main Menu & Full Remappable Controls**:
-  - `Start` -> **Singleplayer**, **Multiplayer**, **Level Editor**
-  - `Options` -> Full keybind remapping (`Left`, `Right`, `Up`, `Down`, `Crawl`, `Jump`, `Jetpack`, `Go Thru Door`, `Police Shield`, `Use Power`, `Switch Power`, `Shoot`, `Switch Weapon`), audio sliders, screen shake, and mouse aim toggle.
-- **Mission: Impossible III (2006 Java) Tactical Spy Mechanics**:
-  - **Prone Crawling**: Slip through tight 1-tile air ducts and crawl cleanly underneath waist-high red security laser beams.
-  - **Multi-Room Door Transitions (Singleplayer & Multiplayer)**: Walk up to doors and press `Go Thru Door` (`[E]`) to switch between interconnected rooms, vaults, basements, armories, and rooftops—complete with a live Multi-Room Facility Radar!
-  - **Security Terminals & Keycards**: Hack terminals to shut down laser grids and ceiling turrets or unlock restricted doors.
-- **Minecraft-Style Half-Hearts & 5 Lives**:
-  - 10 Pixel Hearts (`20` Half-Hearts, supporting half-heart precision damage & healing) + **5 Lives** per match.
-- **Ballistic Police Riot Shield with Durability**:
-  - Raise your `"POLICE"` shield (`[F]`) to deflect frontal gunfire and blasts with ricochet sparks, visible cracking stages, and durability management while firing your tactical sidearm.
-- **Limited-Fuel Jetpack**:
-  - Thrust and dogfight mid-air Mini-Militia style (`[L-SHIFT]` or `Right-Click`) with dynamic pixel fire exhaust and ground fuel regeneration.
-- **9 Weapons (Including Flamethrower, RPG-7 & Heavy Specials)**:
-  1. **IMF Sidearm** (Infinite backup ammo, usable with Riot Shield raised)
-  2. **Pulse Carbine** (Rapid-fire Contra rifle)
-  3. **Breacher 12G Shotgun** (5-pellet close-quarters blast)
-  4. **Inferno Flamethrower** (Bouncing fire stream + burn DoT + corridor glow)
-  5. **RPG-7 Warhead** (Accelerating high-explosive rocket + massive shockwave)
-  6. **Hyper Railgun** (Wall & shield-piercing cyan ion beam)
-  7. **Tesla Arc Gun** (Chain-lightning bolts jumping across nearby targets)
-  8. **Vulcan Minigun** (High-ROF gatling storm with shell casing fountain)
-  9. **Plasma Thumper** (Bouncing volatile plasma grenades)
-- **All 10 Tactical & Contra Powers**:
-  1. **Aero Double Jump** | 2. **Spread Bullet** | 3. **Phantom Phase Dash** | 4. **Chrono Reflex (Bullet-Time)** | 5. **Ricochet Rounds** | 6. **Vampiric Leech** | 7. **EMP Shockwave** | 8. **Optical Spy Camo** | 9. **2X Overcharge** | 10. **Homing Micro-Missile Swarm**
-- **Mini Militia Style Room-Code Multiplayer**:
-  - **Create Room** -> Generates a shareable 5-character Room Code (e.g. `SPY42`), choose any multi-room map, optionally add AI Combat Bots, and play low-latency P2P via WebRTC DataChannels (in browser) or UDP (on desktop)!
-  - **Join Room** -> Enter the Room Code to join your friend's lobby and battle across interconnected rooms with 5 lives!
-- **Interactive Multi-Room Level Editor**:
-  - Build up to 5 linked rooms with walls, catwalks, crawl vents, doors, security lasers, guns, powers, enemies, and bosses—with instant **Test Play** and persistent **Save**!
+The game renders without an FPS cap. Gameplay, world effects and menu animation use fixed 60 Hz simulation steps, so device rendering speed does not change movement or cooldown speed.
 
-## Running Locally (Desktop Python)
-
-```bash
+```powershell
 python -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
 .venv\Scripts\python main.py
 ```
 
-## Building for Web (Pygbag WebAssembly)
+For web builds, the repository's GitHub Actions workflow runs:
 
 ```bash
-.venv\Scripts\python -m pygbag --build main.py
+python -m pygbag --build --width 960 --height 540 --ume_block 0 --template custom.tmpl --title "Lutuputu Gun Game" main.py
 ```
-The static web bundle is generated inside `build/web/`.
+
+## Features
+
+- Nine original weapons remain available, including RPG-7, railgun and plasma launcher. New gravity, portal, katana, sniper, arc-bomb, guided rocket, laser, net and fireworks weapons are additions.
+- Grenades, mines, default dash, pickup invisibility, directional umbrella shields, climbable ropes, extra doors, destructible hide boxes, and variable-time health/grenade spawns.
+- Multiplayer modes: Deathmatch, Brawl, Sniper, Heavy, Spy, contested team Hack, Doors, Jet Bombing, Dismantle Bombs, Pass Bomb and Drones.
+- Sprite-mask character hits, fixed-step movement, interpolated remote-player movement, multi-touch mobile controls, player chat and preset stickers.
+- Agent HQ offers a 100-item cosmetic catalog, currency, rating/ranks, leaderboards, tournaments, friends, global chat and news. Browser builds use Cloudflare D1; desktop builds keep settings and purchases locally.
+- Cloudflare D1 migration: [`cloudflare/migrations/0001_init.sql`](cloudflare/migrations/0001_init.sql). The email-code admin page is served at `/admin`; configure `ADMIN_EMAIL`, `ADMIN_FROM`, `ADMIN_SESSION_SECRET` and `RESEND_API_KEY` as Worker secrets to enable login and email delivery.
+
+## Controls
+
+- `R`: cycle weapon; `1`–`9`: select an owned weapon.
+- Right mouse / `X`: dash; `Q`: activate selected power; mouse wheel: cycle powers.
+- `T`: chat; `F1`–`F8`: quick stickers; `G`: grenade; `M`: mine.
+- `Tab` is unbound. It no longer duplicates power switching.
+- Mobile HUD controls can be moved and resized in Options.
+
+## Multiplayer and online services
+
+Browser room codes use Cloudflare Durable Objects over WebSockets. When D1 is bound as `DB`, the Worker stores player profiles, purchases, chat, friends, announcements, tournament entries and admin state. Local play remains available if the online services are unreachable.
+
+The repository includes the D1 schema migration and the Pages workflow. After creating D1, bind it to the Worker as `DB` while preserving the existing `ROOMS` Durable Object binding. Admin email delivery also needs the provider secrets described above.

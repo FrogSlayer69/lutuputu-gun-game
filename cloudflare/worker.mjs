@@ -10,14 +10,14 @@ import { DurableObject } from "cloudflare:workers";
  *   Map Voting, late/reconnected match catch-up, and synchronized post-match return to Room Lobby.
  */
 const ORIGIN = "https://frogslayer69.github.io/lutuputu-gun-game";
-const BUILD = "v3_final";
+const BUILD = "v5_phase6";
 
 const MAX_SLOTS = 4;
 const NCHAR = 8;
 const MAP_COUNT = 5;
 const RECONNECT_GRACE_MS = 60000;
 const BOT_NAMES = ["VIPER", "COBRA", "FALCON", "SPECTRE"];
-const GAME_MODES = ["dm", "brawl", "sniper", "heavy", "spy"];
+const GAME_MODES = ["dm", "brawl", "sniper", "heavy", "spy", "hack", "doors", "jet_bombing", "dismantle_bombs", "pass_bomb", "drones"];
 
 const DEFAULT_CFG = {
   created: 0,
@@ -32,6 +32,284 @@ const DEFAULT_CFG = {
   active_match: null,
 };
 
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type,Authorization",
+  "Cache-Control": "no-store",
+};
+
+function apiJson(data, status = 200) {
+  return Response.json(data, { status, headers: corsHeaders });
+}
+
+function safeText(value, max = 120) {
+  return String(value || "").replace(/[\u0000-\u001f\u007f<>]/g, "").trim().slice(0, max);
+}
+
+function validPlayerId(value) {
+  const id = String(value || "");
+  return /^[A-Za-z0-9_-]{16,48}$/.test(id) ? id : "";
+}
+
+function validPlayerToken(value) {
+  const token = String(value || "");
+  return /^[A-Za-z0-9_-]{32,64}$/.test(token) ? token : "";
+}
+
+async function authorizePlayer(env, playerId, token) {
+  if (!env.DB || !validPlayerId(playerId) || !validPlayerToken(token)) return false;
+  const row = await env.DB.prepare("SELECT player_secret_hash FROM profiles WHERE player_id=?").bind(playerId).first();
+  if (!row || !row.player_secret_hash) return false;
+  return row.player_secret_hash === await sha256Hex(token);
+}
+
+async function readJson(request, maxBytes = 16_384) {
+  const text = await request.text();
+  if (text.length > maxBytes) throw new Error("Request too large");
+  try { return JSON.parse(text || "{}"); } catch (_) { throw new Error("Invalid JSON"); }
+}
+
+async function sha256Hex(value) {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function randomHex(length = 32) {
+  const bytes = crypto.getRandomValues(new Uint8Array(length));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function requireAdmin(request, env) {
+  if (!env.DB || !env.ADMIN_EMAIL || !env.ADMIN_SESSION_SECRET) return false;
+  const token = (request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
+  if (token.length < 40 || token.length > 128) return false;
+  const hash = await sha256Hex(`${token}.${env.ADMIN_SESSION_SECRET}`);
+  const row = await env.DB.prepare("SELECT email, expires_at FROM admin_sessions WHERE token_hash = ?").bind(hash).first();
+  if (!row || row.email.toLowerCase() !== env.ADMIN_EMAIL.toLowerCase() || row.expires_at < Date.now()) return false;
+  return true;
+}
+
+async function handleAdminApi(request, env, url) {
+  if (!env.DB) return apiJson({ error: "D1 is not configured" }, 503);
+  if (url.pathname === "/api/admin/request-code" && request.method === "POST") {
+    if (!env.ADMIN_EMAIL || !env.RESEND_API_KEY || !env.ADMIN_FROM || !env.ADMIN_SESSION_SECRET) return apiJson({ error: "Admin email delivery is not configured" }, 503);
+    const body = await readJson(request, 2048);
+    const email = safeText(body.email, 160).toLowerCase();
+    if (email !== env.ADMIN_EMAIL.toLowerCase()) return apiJson({ error: "Email is not authorized" }, 403);
+    const previous = await env.DB.prepare("SELECT created_at FROM admin_codes WHERE email = ?").bind(email).first();
+    if (previous && Date.now() - previous.created_at < 30_000) return apiJson({ error: "Wait 30 seconds before requesting another code" }, 429);
+    const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1_000_000).padStart(6, "0");
+    const codeHash = await sha256Hex(`${email}.${code}.${env.ADMIN_SESSION_SECRET}`);
+    const now = Date.now();
+    await env.DB.prepare("INSERT OR REPLACE INTO admin_codes(email,code_hash,expires_at,attempts,created_at) VALUES(?,?,?,?,?)")
+      .bind(email, codeHash, now + 10 * 60_000, 0, now).run();
+    const mail = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ from: env.ADMIN_FROM, to: [email], subject: "Lutuputu admin sign-in code", text: `Your one-time admin code is ${code}. It expires in 10 minutes.` }),
+    });
+    if (!mail.ok) return apiJson({ error: "Email delivery failed" }, 502);
+    return apiJson({ ok: true });
+  }
+  if (url.pathname === "/api/admin/verify-code" && request.method === "POST") {
+    if (!env.ADMIN_EMAIL || !env.ADMIN_SESSION_SECRET) return apiJson({ error: "Admin login is not configured" }, 503);
+    const body = await readJson(request, 2048);
+    const email = safeText(body.email, 160).toLowerCase();
+    const code = String(body.code || "").replace(/\D/g, "").slice(0, 6);
+    if (email !== env.ADMIN_EMAIL.toLowerCase() || code.length !== 6) return apiJson({ error: "Invalid email or code" }, 403);
+    const row = await env.DB.prepare("SELECT code_hash, expires_at, attempts FROM admin_codes WHERE email = ?").bind(email).first();
+    const expected = await sha256Hex(`${email}.${code}.${env.ADMIN_SESSION_SECRET}`);
+    if (!row || row.expires_at < Date.now() || row.attempts >= 5 || row.code_hash !== expected) {
+      if (row) await env.DB.prepare("UPDATE admin_codes SET attempts = attempts + 1 WHERE email = ?").bind(email).run();
+      return apiJson({ error: "Invalid or expired code" }, 401);
+    }
+    await env.DB.prepare("DELETE FROM admin_codes WHERE email = ?").bind(email).run();
+    const session = randomHex(32);
+    const hash = await sha256Hex(`${session}.${env.ADMIN_SESSION_SECRET}`);
+    const now = Date.now();
+    await env.DB.prepare("INSERT INTO admin_sessions(token_hash,email,expires_at,created_at) VALUES(?,?,?,?)")
+      .bind(hash, email, now + 12 * 60 * 60_000, now).run();
+    return apiJson({ session, expires_in: 43_200 });
+  }
+  if (!(await requireAdmin(request, env))) return apiJson({ error: "Admin sign-in required" }, 401);
+  if (url.pathname === "/api/admin/state" && request.method === "GET") {
+    const { results: saves = [] } = await env.DB.prepare("SELECT save_key, state_json, updated_at FROM game_saves ORDER BY updated_at DESC LIMIT 20").all();
+    const { results: announcements = [] } = await env.DB.prepare("SELECT id,title,body,active,created_at FROM announcements ORDER BY id DESC LIMIT 20").all();
+    const { results: settings = [] } = await env.DB.prepare("SELECT setting_key,setting_value FROM admin_settings").all();
+    const parsedSaves = Object.fromEntries(saves.map((s) => [s.save_key, (() => { try { return JSON.parse(s.state_json); } catch (_) { return {}; } })()]));
+    return apiJson({ ok: true, saves: parsedSaves, announcements, settings: Object.fromEntries(settings.map((s) => [s.setting_key, s.setting_value])) });
+  }
+  if (url.pathname === "/api/admin/save" && request.method === "POST") {
+    const body = await readJson(request, 128_000);
+    const key = safeText(body.key, 48);
+    if (!key || !body.state || typeof body.state !== "object") return apiJson({ error: "A save key and state object are required" }, 400);
+    await env.DB.prepare("INSERT INTO game_saves(save_key,state_json,updated_by,updated_at) VALUES(?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(save_key) DO UPDATE SET state_json=excluded.state_json,updated_by=excluded.updated_by,updated_at=excluded.updated_at")
+      .bind(key, JSON.stringify(body.state), env.ADMIN_EMAIL.toLowerCase()).run();
+    return apiJson({ ok: true });
+  }
+  if (url.pathname === "/api/admin/announcement" && request.method === "POST") {
+    const body = await readJson(request, 4096);
+    const title = safeText(body.title, 80), text = safeText(body.body, 500);
+    if (!title || !text) return apiJson({ error: "Title and message are required" }, 400);
+    await env.DB.prepare("INSERT INTO announcements(title,body,active) VALUES(?,?,1)").bind(title, text).run();
+    return apiJson({ ok: true });
+  }
+  if (url.pathname === "/api/admin/control" && request.method === "POST") {
+    const body = await readJson(request, 4096);
+    const key = safeText(body.key, 40);
+    if (!["maintenance", "global_message"].includes(key)) return apiJson({ error: "Unsupported control" }, 400);
+    await env.DB.prepare("INSERT INTO admin_settings(setting_key,setting_value) VALUES(?,?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')")
+      .bind(key, safeText(body.value, 500)).run();
+    return apiJson({ ok: true });
+  }
+  return apiJson({ error: "Not found" }, 404);
+}
+
+async function handleGameApi(request, env, url) {
+  if (url.pathname.startsWith("/api/admin/")) return handleAdminApi(request, env, url);
+  if (url.pathname === "/api/admin/state" || url.pathname === "/api/admin/save" || url.pathname === "/api/admin/announcement" || url.pathname === "/api/admin/control") return handleAdminApi(request, env, url);
+  if (!env.DB) return apiJson({ error: "D1 is not configured" }, 503);
+  if (url.pathname === "/api/profile/sync" && request.method === "POST") {
+    const body = await readJson(request, 12_000);
+    const playerId = validPlayerId(body.player_id);
+    const playerToken = validPlayerToken(body.player_token);
+    if (!playerId || !playerToken) return apiJson({ error: "Invalid player credentials" }, 400);
+    const secretHash = await sha256Hex(playerToken);
+    const existing = await env.DB.prepare("SELECT player_secret_hash FROM profiles WHERE player_id=?").bind(playerId).first();
+    if (existing && existing.player_secret_hash !== secretHash) return apiJson({ error: "Profile credentials do not match" }, 403);
+    const username = safeText(body.username, 16).toUpperCase() || "AGENT";
+    const starter = ["hat_00", "clothing_00", "boots_00", "glasses_00"];
+    const equipped = { hat: "hat_00", clothing: "clothing_00", boots: "boots_00", glasses: "glasses_00" };
+    await env.DB.prepare("INSERT INTO profiles(player_id,player_secret_hash,username,rating,currency,games_played,wins,cosmetics_json,equipped_json) VALUES(?,?,?,1000,500,0,0,?,?) ON CONFLICT(player_id) DO UPDATE SET username=excluded.username,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')")
+      .bind(playerId,secretHash,username,JSON.stringify(starter),JSON.stringify(equipped)).run();
+    return apiJson({ ok: true, player_id: playerId });
+  }
+  if (url.pathname === "/api/store/purchase" && request.method === "POST") {
+    const body = await readJson(request, 2048);
+    const playerId = validPlayerId(body.player_id), token = validPlayerToken(body.player_token);
+    const itemId = safeText(body.item_id, 32);
+    const match = /^(hat|clothing|boots|glasses)_(\d{2})$/.exec(itemId);
+    if (!playerId || !token || !match || Number(match[2]) > 24) return apiJson({ error: "Invalid purchase" }, 400);
+    if (!await authorizePlayer(env, playerId, token)) return apiJson({ error: "Profile credentials do not match" }, 403);
+    const slot = match[1], index = Number(match[2]);
+    const price = index === 0 ? 0 : 80 + (index % 5) * 45;
+    const current = await env.DB.prepare("SELECT currency,cosmetics_json,equipped_json FROM profiles WHERE player_id=?").bind(playerId).first();
+    if (!current) return apiJson({ error: "Profile not found" }, 404);
+    let owned = [], equipped = {};
+    try { owned = JSON.parse(current.cosmetics_json || "[]"); } catch (_) {}
+    try { equipped = JSON.parse(current.equipped_json || "{}"); } catch (_) {}
+    const alreadyOwned = owned.includes(itemId);
+    if (!alreadyOwned && Number(current.currency) < price) return apiJson({ error: "Not enough credits" }, 409);
+    if (!alreadyOwned) owned.push(itemId);
+    equipped[slot] = itemId;
+    const balance = Math.max(0, Number(current.currency) - (alreadyOwned ? 0 : price));
+    const result = await env.DB.prepare("UPDATE profiles SET currency=?,cosmetics_json=?,equipped_json=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE player_id=? AND player_secret_hash=? AND currency>=?")
+      .bind(balance,JSON.stringify(owned),JSON.stringify(equipped),playerId,await sha256Hex(token),alreadyOwned ? 0 : price).run();
+    if (result.meta?.changes === 0) return apiJson({ error: "Purchase could not be completed" }, 409);
+    return apiJson({ ok: true, profile: { currency: balance, owned_cosmetics: owned, equipped_cosmetics: equipped } });
+  }
+  if (url.pathname === "/api/profile" && request.method === "GET") {
+    const playerId = validPlayerId(url.searchParams.get("id"));
+    if (!playerId) return apiJson({ error: "Invalid player id" }, 400);
+    const profile = await env.DB.prepare("SELECT player_id,username,rating,currency,games_played,wins,cosmetics_json,equipped_json FROM profiles WHERE player_id = ?").bind(playerId).first();
+    return apiJson({ profile: profile || null });
+  }
+  if (url.pathname === "/api/match/result" && request.method === "POST") {
+    const body = await readJson(request, 2048);
+    const playerId = validPlayerId(body.player_id);
+    if (!await authorizePlayer(env, playerId, body.player_token)) return apiJson({ error: "Profile credentials do not match" }, 403);
+    const score = clampInt(body.score, 0, 100_000, 0);
+    const won = Boolean(body.won);
+    const tournamentId = clampInt(body.tournament_id, 0, 2_000_000_000, 0);
+    if (!playerId) return apiJson({ error: "Invalid player id" }, 400);
+    let tournamentEligible = false;
+    if (tournamentId > 0) {
+      const entry = await env.DB.prepare("SELECT 1 FROM tournament_entries WHERE tournament_id=? AND player_id=?").bind(tournamentId,playerId).first();
+      tournamentEligible = Boolean(entry);
+    }
+    const ranked = Boolean(body.ranked || tournamentEligible);
+    const delta = ranked ? (won ? 24 : -14) : 0;
+    const reward = Math.max(20, Math.min(150, 20 + Math.floor(score / 30)));
+    const profile = await env.DB.prepare("SELECT rating FROM profiles WHERE player_id=?").bind(playerId).first();
+    const oldRating = profile ? Number(profile.rating) : 1000;
+    const newRating = Math.max(0, Math.min(4000, oldRating + delta));
+    await env.DB.prepare("INSERT INTO profiles(player_id,player_secret_hash,username,rating,currency,games_played,wins) VALUES(?,?,?, ?,500+?,1,?) ON CONFLICT(player_id) DO UPDATE SET rating=?,currency=profiles.currency+?,games_played=profiles.games_played+1,wins=profiles.wins+?")
+      .bind(playerId,await sha256Hex(body.player_token),safeText(body.username,16).toUpperCase()||"AGENT",newRating,reward,won?1:0,newRating,reward,won?1:0).run();
+    if (tournamentEligible && won) await env.DB.prepare("UPDATE tournament_entries SET wins=wins+1 WHERE tournament_id=? AND player_id=?").bind(tournamentId,playerId).run();
+    return apiJson({ ok: true, reward, rating_delta: delta, rating: newRating });
+  }
+  if (url.pathname === "/api/leaderboard" && request.method === "GET") {
+    const limit = clampInt(url.searchParams.get("limit"), 1, 50, 20);
+    const { results = [] } = await env.DB.prepare("SELECT username,rating,wins,games_played FROM profiles ORDER BY rating DESC,wins DESC LIMIT ?").bind(limit).all();
+    return apiJson({ players: results });
+  }
+  if (url.pathname === "/api/announcements" && request.method === "GET") {
+    const { results = [] } = await env.DB.prepare("SELECT id,title,body,created_at FROM announcements WHERE active=1 ORDER BY id DESC LIMIT 10").all();
+    return apiJson({ announcements: results });
+  }
+  if (url.pathname === "/api/tournaments" && request.method === "GET") {
+    const { results = [] } = await env.DB.prepare("SELECT t.id,t.title,t.mode,t.starts_at,t.max_players,t.status,(SELECT count(*) FROM tournament_entries e WHERE e.tournament_id=t.id) AS entrants FROM tournaments t WHERE t.status IN ('open','running') ORDER BY t.starts_at LIMIT 20").all();
+    return apiJson({ tournaments: results });
+  }
+  if (url.pathname === "/api/tournaments/join" && request.method === "POST") {
+    const body = await readJson(request, 2048);
+    const playerId = validPlayerId(body.player_id), tournamentId = clampInt(body.tournament_id, 1, 2_000_000_000, 0);
+    if (!playerId || !tournamentId) return apiJson({ error: "Invalid tournament or player" }, 400);
+    if (!await authorizePlayer(env, playerId, body.player_token)) return apiJson({ error: "Profile credentials do not match" }, 403);
+    const tournament = await env.DB.prepare("SELECT max_players,status FROM tournaments WHERE id=?").bind(tournamentId).first();
+    if (!tournament || tournament.status !== "open") return apiJson({ error: "Tournament is closed" }, 409);
+    const count = await env.DB.prepare("SELECT count(*) AS n FROM tournament_entries WHERE tournament_id=?").bind(tournamentId).first();
+    if (count.n >= tournament.max_players) return apiJson({ error: "Tournament is full" }, 409);
+    await env.DB.prepare("INSERT OR IGNORE INTO tournament_entries(tournament_id,player_id) VALUES(?,?)").bind(tournamentId,playerId).run();
+    return apiJson({ ok: true });
+  }
+  if (url.pathname === "/api/friends" && request.method === "GET") {
+    const playerId = validPlayerId(url.searchParams.get("player_id"));
+    if (!playerId) return apiJson({ error: "Invalid player id" }, 400);
+    const { results = [] } = await env.DB.prepare("SELECT p.player_id,p.username,f.status,CASE WHEN f.player_id=? THEN 'outgoing' ELSE 'incoming' END AS direction FROM friendships f JOIN profiles p ON p.player_id=CASE WHEN f.player_id=? THEN f.friend_id ELSE f.player_id END WHERE f.player_id=? OR f.friend_id=? ORDER BY f.created_at DESC LIMIT 40").bind(playerId,playerId,playerId,playerId).all();
+    return apiJson({ friends: results });
+  }
+  if (url.pathname === "/api/friends" && request.method === "POST") {
+    const body = await readJson(request, 2048);
+    const playerId = validPlayerId(body.player_id), friendId = validPlayerId(body.friend_id);
+    if (!playerId || !friendId || playerId === friendId) return apiJson({ error: "Invalid friend request" }, 400);
+    if (!await authorizePlayer(env, playerId, body.player_token)) return apiJson({ error: "Profile credentials do not match" }, 403);
+    await env.DB.prepare("INSERT OR IGNORE INTO friendships(player_id,friend_id,status) SELECT ?,?,'pending' WHERE EXISTS(SELECT 1 FROM profiles WHERE player_id=?) AND EXISTS(SELECT 1 FROM profiles WHERE player_id=?)")
+      .bind(playerId,friendId,playerId,friendId).run();
+    return apiJson({ ok: true });
+  }
+  if (url.pathname === "/api/friends/accept" && request.method === "POST") {
+    const body = await readJson(request, 2048);
+    const playerId = validPlayerId(body.player_id), friendId = validPlayerId(body.friend_id);
+    if (!playerId || !friendId || playerId === friendId) return apiJson({ error: "Invalid friend request" }, 400);
+    if (!await authorizePlayer(env, playerId, body.player_token)) return apiJson({ error: "Profile credentials do not match" }, 403);
+    const requestRow = await env.DB.prepare("SELECT 1 FROM friendships WHERE player_id=? AND friend_id=? AND status='pending'").bind(friendId,playerId).first();
+    if (!requestRow) return apiJson({ error: "No pending request from this player" }, 404);
+    await env.DB.prepare("UPDATE friendships SET status='accepted' WHERE (player_id=? AND friend_id=?) OR (player_id=? AND friend_id=?)").bind(friendId,playerId,playerId,friendId).run();
+    return apiJson({ ok: true });
+  }
+  if (url.pathname === "/api/chat" && request.method === "GET") {
+    const room = safeText(url.searchParams.get("room"), 8).toUpperCase();
+    const { results = [] } = await env.DB.prepare("SELECT username,message,created_at FROM chat_messages WHERE room_code=? ORDER BY id DESC LIMIT 40").bind(room).all();
+    return apiJson({ messages: results.reverse() });
+  }
+  if (url.pathname === "/api/chat" && request.method === "POST") {
+    const body = await readJson(request, 2048);
+    const playerId = validPlayerId(body.player_id);
+    const username = safeText(body.username, 16).toUpperCase() || "AGENT";
+    const room = safeText(body.room, 8).toUpperCase() || "GLOBAL";
+    const message = safeText(body.message, 120);
+    if (!playerId || !message) return apiJson({ error: "Player and message are required" }, 400);
+    if (!await authorizePlayer(env, playerId, body.player_token)) return apiJson({ error: "Profile credentials do not match" }, 403);
+    await env.DB.prepare("INSERT INTO chat_messages(room_code,player_id,username,message) VALUES(?,?,?,?)").bind(room,playerId,username,message).run();
+    return apiJson({ ok: true });
+  }
+  return apiJson({ error: "Not found" }, 404);
+}
+
+const ADMIN_PAGE = `<!doctype html><html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lutuputu Admin</title><style>body{background:#0b0d16;color:#eef5ff;font:15px Consolas,monospace;max-width:760px;margin:32px auto;padding:0 16px}h1{color:#00e4ff}section{background:#101421;border:1px solid #445882;padding:16px;margin:14px 0}input,textarea,button{font:inherit;color:inherit;background:#171e30;border:1px solid #536b9a;padding:8px;margin:4px}textarea{width:98%;min-height:90px}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>LUTUPUTU / ADMIN</h1><p>One-time email code access.</p><section id="login"><input id="email" type="email" placeholder="Admin email"><button id="send">Send code</button><input id="code" inputmode="numeric" maxlength="6" placeholder="6-digit code"><button id="verify">Sign in</button><p id="msg"></p></section><main id="app" hidden><section><h2>State</h2><pre id="state"></pre></section><section><h2>Save control</h2><input id="key" value="global"><textarea id="data">{}</textarea><button id="save">Save</button></section><section><h2>Announcement</h2><input id="title" placeholder="Title"><textarea id="body" placeholder="Message"></textarea><button id="news">Publish</button></section><button id="logout">Sign out</button></main><script>const $=x=>document.getElementById(x),k="lutu_admin_session";async function api(p,b){let r=await fetch(p,{method:b?"POST":"GET",headers:{"Content-Type":"application/json",...(localStorage.getItem(k)?{Authorization:"Bearer "+localStorage.getItem(k)}:{})},...(b?{body:JSON.stringify(b)}:{})});let d=await r.json();if(!r.ok)throw Error(d.error||r.statusText);return d}async function open(){let d=await api("/api/admin/state");$("state").textContent=JSON.stringify(d,null,2);$("login").hidden=true;$("app").hidden=false}$("send").onclick=async()=>{try{await api("/api/admin/request-code",{email:$("email").value});$("msg").textContent="Check your inbox"}catch(e){$("msg").textContent=e.message}};$("verify").onclick=async()=>{try{let d=await api("/api/admin/verify-code",{email:$("email").value,code:$("code").value});localStorage.setItem(k,d.session);await open()}catch(e){$("msg").textContent=e.message}};$("save").onclick=async()=>{try{await api("/api/admin/save",{key:$("key").value,state:JSON.parse($("data").value)});alert("Saved")}catch(e){alert(e.message)}};$("news").onclick=async()=>{try{await api("/api/admin/announcement",{title:$("title").value,body:$("body").value});alert("Published")}catch(e){alert(e.message)}};$("logout").onclick=()=>{localStorage.removeItem(k);location.reload()};if(localStorage.getItem(k))open().catch(()=>localStorage.removeItem(k));</script></html>`;
+
 function clampInt(v, lo, hi, dflt) {
   const n = Math.round(Number(v));
   if (!Number.isFinite(n)) return dflt;
@@ -41,6 +319,7 @@ function clampInt(v, lo, hi, dflt) {
 export class GameRoom extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
+    this.env = env;
     ctx.blockConcurrencyWhile(async () => {
       this.ctx.storage.sql.exec(`
         CREATE TABLE IF NOT EXISTS room_kv (
@@ -478,9 +757,10 @@ export class GameRoom extends DurableObject {
 
     if (pt === "start_req") {
       if (!isHost) return;
-      const usedSlots = new Set(members.map((m) => m.slot));
-      const takenChars = new Set(members.map((m) => m.char_idx));
-      const roster = members.map((m) => ({
+      const matchMembers = cfg.game_mode === "hack" ? members.slice(0, 2) : members;
+      const usedSlots = new Set(matchMembers.map((m) => m.slot));
+      const takenChars = new Set(matchMembers.map((m) => m.char_idx));
+      const roster = matchMembers.map((m) => ({
         slot: m.slot,
         name: m.name,
         char_idx: m.char_idx,
@@ -488,7 +768,8 @@ export class GameRoom extends DurableObject {
         is_bot: false,
       }));
       let addedBots = 0;
-      for (let s = 0; s < MAX_SLOTS && addedBots < cfg.bot_count; s++) {
+      const wantedBots = cfg.game_mode === "hack" ? (matchMembers.length === 1 ? 1 : 0) : cfg.bot_count;
+      for (let s = 0; s < MAX_SLOTS && addedBots < wantedBots; s++) {
         if (usedSlots.has(s)) continue;
         const bChar = this._randomFreeChar(takenChars);
         takenChars.add(bChar);
@@ -534,6 +815,20 @@ export class GameRoom extends DurableObject {
         this._broadcast({ t: "return_lobby" });
       }
       this._broadcastLobby();
+      return;
+    }
+
+    if (pt === "chat") {
+      const text = safeText(pkt.text, 120);
+      const sticker = safeText(pkt.sticker, 16);
+      if (!text && !sticker) return;
+      const roomCode = String(new URL(request.url).pathname.split("/").pop() || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8);
+      const chatPkt = { t: "chat", slot: me.slot, name: me.name, text, sticker, ts: now };
+      if (this.env.DB) {
+        await this.env.DB.prepare("INSERT INTO chat_messages(room_code,player_id,username,message) VALUES(?,?,?,?)")
+          .bind(roomCode, me.token, me.name, text || `[${sticker}]`).run();
+      }
+      this._broadcast(chatPkt);
       return;
     }
 
@@ -593,12 +888,17 @@ async function serveGame(request, env) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders });
+    if (url.pathname === "/admin" || url.pathname === "/admin/") {
+      return new Response(ADMIN_PAGE, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } });
+    }
     if (url.pathname === "/api/health") {
       return Response.json(
-        { ok: true, game: "Lutuputu Gun Game", proto: 4, build: BUILD, colo: (request.cf && request.cf.colo) || "EDGE" },
-        { headers: { "Access-Control-Allow-Origin": "*" } }
+        { ok: true, game: "Lutuputu Gun Game", proto: 5, build: BUILD, d1: Boolean(env.DB), admin_email_configured: Boolean(env.ADMIN_EMAIL && env.RESEND_API_KEY && env.ADMIN_FROM && env.ADMIN_SESSION_SECRET), colo: (request.cf && request.cf.colo) || "EDGE" },
+        { headers: corsHeaders }
       );
     }
+    if (url.pathname.startsWith("/api/")) return handleGameApi(request, env, url);
     if (url.pathname.startsWith("/ws/room/")) {
       const code = url.pathname.slice("/ws/room/".length).trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8);
       if (!code) return new Response("Invalid room code", { status: 400 });

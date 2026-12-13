@@ -19,6 +19,26 @@ from src.config import (
 from src.vfx import GhostTrail, Shockwave, PixelParticle
 
 
+def _surface_mask(cache, surface):
+    key = id(surface)
+    mask = cache.get(key)
+    if mask is None:
+        mask = pygame.mask.from_surface(surface)
+        cache[key] = mask
+    return mask
+
+
+def _masks_overlap(parts_a, parts_b):
+    for mask_a, rect_a in parts_a:
+        for mask_b, rect_b in parts_b:
+            if not rect_a.colliderect(rect_b):
+                continue
+            offset = (rect_b.x - rect_a.x, rect_b.y - rect_a.y)
+            if mask_a.overlap(mask_b, offset) is not None:
+                return True
+    return False
+
+
 class Projectile:
     """High-contrast outlined projectile so bullets, rockets, plasma, and flames are super clear."""
 
@@ -56,6 +76,8 @@ class Projectile:
         self.homing = homing
         self.life = life
         self.max_life = life
+        self.portal_cooldown = 0.0
+        self.last_tick = 3
         self.alive = True
         self.hit_ids = set()
 
@@ -65,21 +87,35 @@ class Projectile:
         elif kind == "rocket":
             self.life = 2.4
             self.max_life = 2.4
-        elif kind == "plasma":
+        elif kind == "seeker":
+            self.life = 2.6
+            self.max_life = 2.6
+            self.homing = True
+            self.locked_target_id = None
+            self.homing_cone = math.radians(34.0)
+            self.turn_rate = 2.7
+        elif kind in ("plasma", "bomb_arc", "grenade", "fireworks", "pass_bomb", "jet_bomb"):
             self.bounces = max(self.bounces, 2)
-            self.life = 2.1
-            self.max_life = 2.1
+            self.life = 2.1 if kind == "plasma" else (2.4 if kind == "grenade" else 2.0)
+            self.max_life = self.life
+            if kind in ("grenade", "pass_bomb"):
+                self.fuse = self.life
         elif kind == "missile":
             self.homing = True
             self.life = 2.2
             self.max_life = 2.2
+        elif kind == "net":
+            self.life = 4.0
+            self.max_life = 4.0
 
     def update(self, dt, room, targets, vfx):
         if not self.alive:
             return False
         self.life -= dt
+        if self.kind == "pass_bomb":
+            self.fuse = max(0.0, self.life)
         if self.life <= 0:
-            if self.kind in ("rocket", "plasma", "missile"):
+            if self.kind in ("rocket", "plasma", "missile", "seeker", "bomb_arc", "grenade", "pass_bomb", "jet_bomb", "fireworks"):
                 self.alive = False
                 return "explode"
             self.alive = False
@@ -95,26 +131,39 @@ class Projectile:
                 vfx.particles.append(
                     PixelParticle(self.x, self.y, random.uniform(-10, 10), random.uniform(-14, 8), 0.20, 2.0, vfx.SMOKE_COLORS, drag=2.8)
                 )
-        elif self.kind == "missile" and self.homing:
+        elif self.kind in ("missile", "seeker") and self.homing:
             best = None
-            best_d = 210.0
+            best_d = 240.0 if self.kind == "seeker" else 210.0
             for t in targets:
                 if not t.alive or getattr(t, "camo_timer", 0.0) > 0:
                     continue
                 d = math.hypot(t.cx - self.x, t.cy - self.y)
-                if d < best_d:
+                desired = math.atan2(t.cy - self.y, t.cx - self.x)
+                cur = math.atan2(self.vy, self.vx)
+                diff = (desired - cur + math.pi) % math.tau - math.pi
+                if self.kind == "seeker" and abs(diff) > self.homing_cone:
+                    continue
+                if d < best_d and (self.locked_target_id is None or self.locked_target_id == getattr(t, "slot_id", getattr(t, "id", None))):
                     best_d = d
                     best = t
             if best is not None:
                 desired = math.atan2(best.cy - self.y, best.cx - self.x)
                 cur = math.atan2(self.vy, self.vx)
                 diff = (desired - cur + math.pi) % math.tau - math.pi
-                cur += max(-6.5 * dt, min(6.5 * dt, diff))
+                turn_rate = self.turn_rate if self.kind == "seeker" else 6.5
+                cur += max(-turn_rate * dt, min(turn_rate * dt, diff))
                 spd = max(185.0, math.hypot(self.vx, self.vy))
                 self.vx = math.cos(cur) * spd
                 self.vy = math.sin(cur) * spd
+                if self.kind == "seeker" and self.locked_target_id is None:
+                    self.locked_target_id = getattr(best, "slot_id", getattr(best, "id", None))
         elif self.kind == "plasma":
             self.vy += 320.0 * dt
+        elif self.kind in ("bomb_arc", "grenade", "fireworks", "pass_bomb", "jet_bomb"):
+            self.vy += (400.0 if self.kind == "grenade" else 360.0) * dt
+        elif self.kind == "net":
+            self.vy += 520.0 * dt
+            self.vx *= max(0.35, 1.0 - 0.65 * dt)
         elif self.kind == "flame":
             self.vy -= 34.0 * dt
             self.vx *= max(0.0, 1.0 - 1.6 * dt)
@@ -122,12 +171,15 @@ class Projectile:
         nx = self.x + self.vx * dt
         ny = self.y + self.vy * dt
 
+        if nx < 0 or ny < 0 or nx >= room.pixel_w or ny >= room.pixel_h:
+            self.alive = False
+            return False
         if room.is_solid_px(nx, ny):
-            if self.kind in ("rocket", "missile"):
+            if self.kind in ("rocket", "missile", "seeker", "bomb_arc", "grenade", "pass_bomb", "jet_bomb", "fireworks"):
                 self.x, self.y = nx, ny
                 self.alive = False
                 return "explode"
-            if self.bounces > 0 or self.kind == "flame":
+            if self.bounces > 0 or self.kind in ("flame", "net"):
                 if self.kind != "flame":
                     self.bounces -= 1
                     vfx.emit_sparks(self.x, self.y, 2, math.atan2(-self.vy, -self.vx), 0.6, (70, 150), (255, 225, 95))
@@ -139,6 +191,11 @@ class Projectile:
                     self.vy = -self.vy * (0.45 if self.kind == "flame" else 0.82)
                 else:
                     self.y = ny
+                if self.kind == "net":
+                    self.vx *= 0.35
+                    self.vy *= 0.25
+                    if math.hypot(self.vx, self.vy) < 14:
+                        self.vx = self.vy = 0.0
                 if self.kind == "flame" and abs(self.vx) < 12 and abs(self.vy) < 12:
                     self.alive = False
                     return False
@@ -152,6 +209,31 @@ class Projectile:
         self.y = ny
         return True
 
+    def hits_target_pixels(self, target, assets, cam_x=0.0, cam_y=0.0):
+        """Test the visible projectile footprint against the target's sprite mask."""
+        if self.kind in ("plasma", "tesla", "flame", "fireworks", "net", "grenade", "bomb_arc", "pass_bomb", "jet_bomb") or self.team == "enemy":
+            radius = 3 if self.kind in ("plasma", "tesla", "flame") else 2
+            for oy in range(-radius, radius + 1):
+                for ox in range(-radius, radius + 1):
+                    if ox * ox + oy * oy <= radius * radius and target.hit_test_point(self.x + ox, self.y + oy, assets, cam_x, cam_y):
+                        return True
+            return False
+
+        speed = math.hypot(self.vx, self.vy)
+        if speed <= 0.001:
+            return target.hit_test_point(self.x, self.y, assets, cam_x, cam_y)
+        ux, uy = self.vx / speed, self.vy / speed
+        # Match the short trail/body painted by the bullet and rocket draw routines.
+        length = 6 if self.kind in ("rocket", "missile") else 5
+        for back in range(length + 1):
+            cx, cy = self.x - ux * back, self.y - uy * back
+            for side in (-1, 0, 1):
+                px = cx - uy * side
+                py = cy + ux * side
+                if target.hit_test_point(px, py, assets, cam_x, cam_y):
+                    return True
+        return False
+
     def draw(self, surf, cam_x, cam_y, vfx):
         sx = int(self.x - cam_x)
         sy = int(self.y - cam_y)
@@ -161,7 +243,7 @@ class Projectile:
             col = cols[min(len(cols) - 1, int(t * (len(cols) - 1)))]
             r = max(2, int(3.5 * (1.0 - t * 0.4)))
             pygame.draw.circle(surf, col, (sx, sy), r)
-        elif self.kind in ("rocket", "missile"):
+        elif self.kind in ("rocket", "missile", "seeker"):
             ang = math.atan2(self.vy, self.vx)
             tx = int(sx - math.cos(ang) * 6)
             ty = int(sy - math.sin(ang) * 6)
@@ -177,6 +259,19 @@ class Projectile:
             pygame.draw.circle(surf, (10, 14, 22), (sx, sy), 4)
             pygame.draw.circle(surf, (195, 155, 255), (sx, sy), 3)
             pygame.draw.circle(surf, (255, 255, 255), (sx, sy), 1)
+        elif self.kind in ("bomb_arc", "grenade", "pass_bomb", "jet_bomb"):
+            pygame.draw.circle(surf, (25, 20, 28), (sx, sy), 5 if self.kind == "bomb_arc" else 4)
+            pygame.draw.circle(surf, self.color, (sx, sy), 3)
+            pygame.draw.rect(surf, (255, 245, 180), (sx - 1, sy - 5, 3, 2))
+        elif self.kind == "net":
+            pygame.draw.circle(surf, (18, 24, 28), (sx, sy), 6, 2)
+            pygame.draw.circle(surf, self.color, (sx, sy), 5, 1)
+            pygame.draw.line(surf, self.color, (sx - 4, sy - 4), (sx + 4, sy + 4), 1)
+            pygame.draw.line(surf, self.color, (sx + 4, sy - 4), (sx - 4, sy + 4), 1)
+        elif self.kind == "fireworks":
+            pygame.draw.circle(surf, (25, 16, 32), (sx, sy), 4)
+            pygame.draw.circle(surf, self.color, (sx, sy), 3)
+            surf.set_at((sx, sy), (255, 255, 245))
         elif self.team == "enemy":
             # High-contrast Contra enemy bullet orb so player can dodge cleanly!
             pygame.draw.circle(surf, (12, 10, 18), (sx, sy), 3)
@@ -227,6 +322,15 @@ class Agent:
         self.burn_timer = 0.0
         self.burn_tick = 0.0
         self.burn_attacker = None
+        self.trapped_timer = 0.0
+        self.grenades = 2
+        self.mine_charges = 2
+        self.melee_timer = 0.0
+        self.chat_text = ""
+        self.chat_timer = 0.0
+        self.hidden_box_id = None
+        self.climbing = False
+        self.portal_cooldown = 0.0
 
         self.on_ground = False
         self.crawling = False
@@ -262,6 +366,17 @@ class Agent:
         self.dash_vx = 0.0
         self.dash_vy = 0.0
         self.leech_hits = 0
+        self.cosmetics = {}
+        self.umbrella_kind = ""
+        self.umbrella_durability = 0.0
+        self._umbrella_cache = {}
+        self.drone_active = False
+        self.drone_x = self.x
+        self.drone_y = self.y - 20
+        self.drone_hp = 0
+        self.drone_controller_slot = slot_id
+        self.drone_hijack_timer = 0.0
+        self.drone_fire_cooldown = 0.0
 
         # Mini Militia Score & Combat Stats
         self.keycards = 0
@@ -279,6 +394,7 @@ class Agent:
         self.bot_strafe = 1
         self.bot_fly_timer = 0.0
         self.bot_fly_cooldown = random.uniform(0.8, 2.4)
+        self._hit_mask_cache = {}
 
     def set_character(self, char_idx):
         self.char_idx = int(char_idx) % len(PLAYER_CHARACTERS)
@@ -337,7 +453,7 @@ class Agent:
 
     @property
     def camo_timer(self):
-        return self.power_timers.get("stealth_camo", 0.0)
+        return max(self.power_timers.get("stealth_camo", 0.0), self.power_timers.get("invisibility", 0.0))
 
     def has_power(self, pid):
         return pid in self.unlocked_powers
@@ -358,7 +474,11 @@ class Agent:
 
     def give_weapon(self, wid):
         spec = WEAPONS[wid]
-        if spec["ammo"] == -1:
+        if wid == "portal":
+            self.weapons[wid] = 3
+        elif wid == "seeker":
+            self.weapons[wid] = 1
+        elif spec["ammo"] == -1:
             self.weapons[wid] = -1
         else:
             self.weapons[wid] = min(spec["ammo"] * 2, self.weapons.get(wid, 0) + spec["ammo"])
@@ -430,12 +550,20 @@ class Agent:
             return True
         return False
 
-    def take_damage(self, half_hearts, source_x, world, attacker_slot=None, ignore_shield=False, is_emp=False):
+    def take_damage(self, half_hearts, source_x, world, attacker_slot=None, ignore_shield=False, is_emp=False, shield_contact=False):
         if not self.alive or self.invuln_timer > 0 or self.door_grace > 0 or self.power_active("phase_dash"):
             return False
 
         from_front = (source_x - self.cx) * self.facing >= -4.0
-        if self.shield_up and self.shield_durability > 0 and from_front and not ignore_shield:
+        if shield_contact and self.umbrella_durability > 0 and not ignore_shield:
+            self.umbrella_durability = max(0.0, self.umbrella_durability - max(8.0, half_hearts * 7.0))
+            world.audio.play("shield_block")
+            world.vfx.emit_sparks(self.cx + math.cos(self.aim_angle) * 16, self.cy + math.sin(self.aim_angle) * 16, 3, self.aim_angle + math.pi, 0.6, (90, 180), (150, 235, 255))
+            if self.umbrella_durability <= 0:
+                self.umbrella_kind = ""
+                world.vfx.add_text(self.cx, self.y - 10, "UMBRELLA BROKE", (150, 225, 255))
+            return False
+        if (shield_contact or (self.shield_up and self.shield_durability > 0 and from_front)) and not ignore_shield:
             drain = half_hearts * (15.0 if is_emp else 7.0)
             self.shield_durability = max(0.0, self.shield_durability - drain)
             world.audio.play("shield_block")
@@ -480,6 +608,8 @@ class Agent:
             self.lives = max(0, self.lives - 1)
         self.shield_up = False
         self.burn_timer = 0.0
+        if self.hidden_box_id is not None:
+            world.expose_hidden_agent(self)
         world.audio.play("death")
         world.vfx.emit_explosion(self.cx, self.cy, radius=22.0, color=self.color)
         if attacker_slot is not None and attacker_slot != self.slot_id:
@@ -506,7 +636,8 @@ class Agent:
             })
 
         can_respawn = getattr(world, "unlimited_lives", False) or self.lives > 0
-        self.respawn_timer = 1.70 if can_respawn else -1.0
+        self.respawn_timer = 3.0 if can_respawn else -1.0
+        world.drop_cosmetics(self)
 
     def respawn(self, x, y, room_id, game_mode="dm"):
         self.x = float(x)
@@ -525,10 +656,14 @@ class Agent:
         self.burn_timer = 0.0
         self.apply_mode_loadout(game_mode)
 
-    def activate_power(self, world):
-        pid = self.current_power_id
+    def activate_power(self, world, power_id=None):
+        pid = power_id or self.current_power_id
+        if pid not in self.unlocked_powers:
+            return False
         if self.power_cooldowns.get(pid, 0.0) > 0.0:
             return False
+        if power_id is not None:
+            self.active_power_idx = self.unlocked_powers.index(pid)
         spec = POWER_BY_ID[pid]
         self.power_cooldowns[pid] = spec["cooldown"]
         self.power_timers[pid] = spec["duration"]
@@ -548,11 +683,123 @@ class Agent:
             world.trigger_emp(self)
         elif pid == "micro_missiles":
             world.fire_micro_missiles(self)
+        elif pid == "remote_drone":
+            self.drone_active = True
+            self.drone_x, self.drone_y = self.cx, self.cy - 28
+            self.drone_hp = 5
+            self.drone_controller_slot = self.slot_id
+            self.drone_hijack_timer = 0.0
+            world.audio.play("powerup")
+            world.vfx.add_text(self.cx, self.y - 12, "DRONE LINKED", spec["color"])
         else:
             world.audio.play("powerup")
             world.vfx.shockwaves.append(Shockwave(self.cx, self.cy, max_radius=28.0, speed=190.0, color=spec["color"]))
             world.vfx.add_text(self.cx, self.y - 12, f"{spec['short']}!", spec["color"])
         return True
+
+    def _body_sprite(self, assets):
+        pack = assets.get_agent_frames(self.char_idx)
+        side_key = "r" if self.facing >= 0 else "l"
+        bank = pack[("flash_" + side_key) if self.hit_flash_timer > 0 else side_key]
+        if self.crawling:
+            idx = int(self.anim_timer * 8) % len(bank["crawl"]) if abs(self.vx) > 6 else 0
+            return bank["crawl"][idx]
+        if not self.on_ground:
+            if self.jetpack_active or self.jetpack_visual_hold > 0:
+                idx = int(self.idle_timer * 16) % len(bank["fly"])
+                return bank["fly"][idx]
+            if self.vy < 15.0:
+                return bank["jump_up"][0]
+            return bank["jump_fall"][0]
+        if self.run_intent and abs(self.vx) > 8.0:
+            idx = int(self.anim_timer * 11) % len(bank["run"])
+            return bank["run"][idx]
+        idx = int(self.idle_timer * 2.4) % len(bank["idle"])
+        return bank["idle"][idx]
+
+    def hit_parts(self, assets, cam_x=0.0, cam_y=0.0):
+        if self.hidden_box_id is not None:
+            return []
+        spr = self._body_sprite(assets)
+        x = int(math.floor(self.cx - cam_x - spr.get_width() * 0.5))
+        y = int(math.floor(self.y + self.h - cam_y - spr.get_height() + 1))
+        parts = [(_surface_mask(self._hit_mask_cache, spr), pygame.Rect(x, y, *spr.get_size()))]
+        if self.shield_up and self.shield_durability > 0:
+            frac = self.shield_durability / SHIELD_MAX_DURABILITY
+            stage = "ok" if frac > 0.66 else ("cracked" if frac > 0.33 else "critical")
+            shield = assets.shields[stage if self.facing >= 0 else stage + "_l"]
+            sx = int(round(self.cx - cam_x + self.facing * 8 - shield.get_width() * 0.5))
+            sy = int(round(self.y + self.h - cam_y - shield.get_height() + 1))
+            parts.append((_surface_mask(self._hit_mask_cache, shield), pygame.Rect(sx, sy, *shield.get_size())))
+        if self.umbrella_kind and self.umbrella_durability > 0:
+            shield = self._umbrella_sprite()
+            sx, sy = int(round(self.cx - cam_x - 16)), int(round(self.cy - cam_y - 16))
+            parts.append((_surface_mask(self._hit_mask_cache, shield), pygame.Rect(sx, sy, 32, 32)))
+        return parts
+
+    def _umbrella_sprite(self):
+        """Aim-oriented umbrella art; its exact alpha mask is also used for hit blocking."""
+        bucket = int(round((self.aim_angle % math.tau) * 16 / math.tau)) % 16
+        cached = self._umbrella_cache.get((self.umbrella_kind, bucket))
+        if cached is not None:
+            return cached
+        surf = pygame.Surface((32, 32), pygame.SRCALPHA)
+        angle = bucket * math.tau / 16
+        ux, uy = math.cos(angle), math.sin(angle)
+        px, py = -uy, ux
+        ox, oy = 16.0, 16.0
+        cx, cy = ox + ux * 12, oy + uy * 12
+        left = (int(cx + px * 9), int(cy + py * 9))
+        right = (int(cx - px * 9), int(cy - py * 9))
+        tip = (int(cx + ux * 4), int(cy + uy * 4))
+        back = (int(cx - ux * 5), int(cy - uy * 5))
+        col = (215, 245, 255) if self.umbrella_kind == "steel" else (105, 215, 255)
+        pygame.draw.polygon(surf, (18, 28, 44), [left, tip, right, back])
+        pygame.draw.polygon(surf, col, [left, tip, right, back], 2)
+        pygame.draw.line(surf, (230, 240, 255), (16, 16), (int(cx), int(cy)), 2)
+        pygame.draw.circle(surf, (255, 255, 240), tip, 1)
+        self._umbrella_cache[(self.umbrella_kind, bucket)] = surf
+        return surf
+
+    def hit_test_point(self, x, y, assets, cam_x=0.0, cam_y=0.0):
+        px, py = int(x - cam_x), int(y - cam_y)
+        for mask, rect in self.hit_parts(assets, cam_x, cam_y):
+            ox, oy = px - rect.x, py - rect.y
+            if 0 <= ox < rect.w and 0 <= oy < rect.h and mask.get_at((ox, oy)):
+                return True
+        return False
+
+    def shield_blocks_point(self, x, y, assets, cam_x=0.0, cam_y=0.0):
+        parts = self.hit_parts(assets, cam_x, cam_y)
+        if len(parts) < 2:
+            return False
+        px, py = int(x - cam_x), int(y - cam_y)
+        for mask, rect in reversed(parts[1:]):
+            ox, oy = px - rect.x, py - rect.y
+            if 0 <= ox < rect.w and 0 <= oy < rect.h and mask.get_at((ox, oy)):
+                return True
+        return False
+
+    def collision_region_at(self, x, y, assets, cam_x=0.0, cam_y=0.0):
+        if self.shield_blocks_point(x, y, assets, cam_x, cam_y):
+            return "shield"
+        return self.body_region_at(x, y, assets, cam_x, cam_y) if self.hit_test_point(x, y, assets, cam_x, cam_y) else None
+
+    def body_region_at(self, x, y, assets, cam_x=0.0, cam_y=0.0):
+        """Classify a sprite-masked hit as a head, torso, or limb hit."""
+        spr = self._body_sprite(assets)
+        left = int(math.floor(self.cx - cam_x - spr.get_width() * 0.5))
+        top = int(math.floor(self.y + self.h - cam_y - spr.get_height() + 1))
+        ry = (y - cam_y - top) / max(1, spr.get_height())
+        rx = (x - cam_x - left) / max(1, spr.get_width())
+        if ry < 0.27:
+            return "head"
+        if ry >= 0.76 or rx < 0.20 or rx > 0.80:
+            return "limb"
+        return "torso"
+
+    def hit_overlaps(self, other, assets, cam_x=0.0, cam_y=0.0):
+        return _masks_overlap(self.hit_parts(assets, cam_x, cam_y), other.hit_parts(assets, cam_x, cam_y))
 
     def fire_weapon(self, world, aim_override=None):
         if self.shoot_cooldown > 0 or not self.alive:
@@ -567,6 +814,10 @@ class Agent:
         if self.is_bot:
             cd *= 1.38  # Fairer fire cadence for bots!
         self.shoot_cooldown = cd
+
+        if self.drone_active and self.power_active("remote_drone"):
+            world.fire_drone(self, self.aim_angle if aim_override is None else aim_override, max(1, spec["damage"]))
+            return
 
         if self.weapons[wid] > 0:
             self.weapons[wid] -= 1
@@ -595,6 +846,19 @@ class Agent:
         if spec["kind"] == "rail":
             world.fire_railgun(self, mx, my, ang, dmg)
             world.audio.play("rail")
+        elif spec["kind"] == "laser":
+            world.fire_laser(self, mx, my, ang, dmg)
+            world.audio.play("laser")
+        elif spec["kind"] == "gravity":
+            world.apply_gravity_field(self, push=math.sin(ang) > 0.38)
+            world.audio.play("emp", 0.25)
+        elif spec["kind"] == "portal":
+            world.fire_portal(self, mx, my, ang)
+            world.audio.play("powerup", 0.55)
+        elif spec["kind"] == "melee":
+            self.melee_timer = 0.22
+            world.swing_katana(self, ang)
+            world.audio.play("katana")
         else:
             snd_map = {
                 "pistol": "pistol",
@@ -605,6 +869,11 @@ class Agent:
                 "tesla": "tesla",
                 "minigun": "carbine",
                 "plasma": "plasma",
+                "sniper": "rail",
+                "bombing": "rpg",
+                "seeker": "rpg",
+                "net": "emp",
+                "fireworks": "powerup",
             }
             world.audio.play(snd_map.get(wid, "carbine"))
             for fan_off in extra_angles:
@@ -624,6 +893,13 @@ class Agent:
                         color=(255, 165, 50) if self.power_active("overcharge") else spec["color"],
                         bounces=bounces if spec["kind"] in ("bullet", "plasma", "tesla") else 0,
                     )
+                    projectile = world.projectiles[-1]
+                    if spec["kind"] == "bomb_arc":
+                        projectile.vy -= 150.0
+                    elif spec["kind"] == "net":
+                        projectile.bounces = 1
+                    elif spec["kind"] == "seeker":
+                        projectile.locked_target_id = world.pick_seeker_target(self, fa)
 
         self.gun_kick = min(4.0, 1.4 + spec["shake"] * 0.4)
         self.vx -= math.cos(ang) * spec["recoil"] * 0.30
@@ -655,6 +931,12 @@ class Agent:
             self.shoot_cooldown = max(0.0, self.shoot_cooldown - dt)
         if self.gun_kick > 0:
             self.gun_kick = max(0.0, self.gun_kick - 30.0 * dt)
+        if self.trapped_timer > 0:
+            self.trapped_timer = max(0.0, self.trapped_timer - dt)
+        if self.melee_timer > 0:
+            self.melee_timer = max(0.0, self.melee_timer - dt)
+        if self.chat_timer > 0:
+            self.chat_timer = max(0.0, self.chat_timer - dt)
         if self.drop_thru_timer > 0:
             self.drop_thru_timer = max(0.0, self.drop_thru_timer - dt)
         if self.jump_buffer_timer > 0:
@@ -708,6 +990,18 @@ class Agent:
             world.audio.play("menu_move")
         if inp.get("use_power"):
             self.activate_power(world)
+        if inp.get("dash_pressed"):
+            self.activate_power(world, "phase_dash")
+        if inp.get("grenade_pressed"):
+            world.throw_grenade(self)
+        if inp.get("mine_pressed"):
+            world.place_mine(self)
+        if self.hidden_box_id is not None:
+            if inp.get("door_pressed"):
+                world.try_use_door_or_terminal(self)
+            if self.hidden_box_id is not None:
+                self.vx = self.vy = 0.0
+                return
 
         move_dir = (1 if inp.get("right") else 0) - (1 if inp.get("left") else 0)
         self.run_intent = move_dir != 0
@@ -730,6 +1024,11 @@ class Agent:
                 ax = self.facing
             self.aim_angle = math.atan2(ay, ax)
 
+        room_ropes = getattr(room, "ropes", [])
+        rope = min(room_ropes, key=lambda r: abs(float(r["x"]) - self.cx), default=None)
+        near_rope = bool(rope and abs(float(rope["x"]) - self.cx) <= 10.0 and float(rope["y1"]) - 10 <= self.cy <= float(rope["y2"]) + 10)
+        self.climbing = bool(near_rope and (inp.get("up") or inp.get("down")))
+
         max_spd = 132.0 if not self.is_bot else 96.0
         if self.crawling:
             max_spd *= 0.56
@@ -740,7 +1039,11 @@ class Agent:
         if self.power_active("chrono_slow"):
             max_spd *= 1.15
 
-        if self.power_active("phase_dash"):
+        if self.trapped_timer > 0:
+            self.vx = 0.0
+            self.vy = min(0.0, self.vy)
+            self.jetpack_active = False
+        elif self.power_active("phase_dash"):
             self.vx = self.dash_vx
             self.vy = self.dash_vy
             if len(world.vfx.ghosts) < 6 and random.random() < 0.55:
@@ -748,6 +1051,10 @@ class Agent:
                 spr = agent_pack[side]["crawl" if self.crawling else "run"][0]
                 world.vfx.ghosts.append(GhostTrail(self.x - 2, self.y, spr, tint=(0, 245, 225), life=0.12))
             world.dash_damage_check(self)
+        elif self.climbing:
+            self.vx = move_dir * 48.0
+            self.vy = (1 if inp.get("down") else -1 if inp.get("up") else 0) * 88.0
+            self.jetpack_active = False
         else:
             accel = 980.0 if self.on_ground else 680.0
             if move_dir == 0 and self.on_ground:
@@ -910,28 +1217,10 @@ class Agent:
         """100% solid, never-blinking, never-vanishing character draw flush with the ground!"""
         if not self.alive:
             return
+        if self.hidden_box_id is not None:
+            return
 
-        pack = assets.get_agent_frames(self.char_idx)
-        side_key = "r" if self.facing >= 0 else "l"
-        bank = pack[("flash_" + side_key) if self.hit_flash_timer > 0 else side_key]
-
-        if self.crawling:
-            idx = int(self.anim_timer * 8) % len(bank["crawl"]) if abs(self.vx) > 6 else 0
-            spr = bank["crawl"][idx]
-        elif not self.on_ground:
-            if self.jetpack_active or self.jetpack_visual_hold > 0:
-                idx = int(self.idle_timer * 16) % len(bank["fly"])
-                spr = bank["fly"][idx]
-            elif self.vy < 15.0:
-                spr = bank["jump_up"][0]
-            else:
-                spr = bank["jump_fall"][0]
-        elif self.run_intent and abs(self.vx) > 8.0:
-            idx = int(self.anim_timer * 11) % len(bank["run"])
-            spr = bank["run"][idx]
-        else:
-            idx = int(self.idle_timer * 2.4) % len(bank["idle"])
-            spr = bank["idle"][idx]
+        spr = self._body_sprite(assets)
 
         # Exact flush ground alignment: bottom boot pixel sits directly on `self.y + self.h`.
         # floor() (not round()) keeps the sprite locked to the same pixel grid as the camera,
@@ -940,7 +1229,12 @@ class Agent:
         draw_y = int(math.floor(self.y + self.h - cam_y - spr.get_height() + 1))
 
         # Only dim remote opponents when THEY use Optical Camo; local player stays 100% solid & clear!
-        if not is_local and self.camo_timer > 0:
+        invis = self.power_active("invisibility")
+        if invis:
+            cloaked = spr.copy()
+            cloaked.set_alpha(65 if is_local else 48)
+            surf.blit(cloaked, (draw_x, draw_y))
+        elif not is_local and self.power_active("stealth_camo"):
             cloaked = spr.copy()
             cloaked.set_alpha(55)
             surf.blit(cloaked, (draw_x, draw_y))
@@ -976,6 +1270,38 @@ class Agent:
             sh_y = int(round(self.y + self.h - cam_y - sh_spr.get_height() + 1))
             surf.blit(sh_spr, (sh_x, sh_y))
 
+        if self.umbrella_kind and self.umbrella_durability > 0:
+            umbrella = self._umbrella_sprite()
+            surf.blit(umbrella, (int(self.cx - cam_x - 16), int(self.cy - cam_y - 16)))
+
+        for cosmetic_kind, cosmetic_id in self.cosmetics.items():
+            if not cosmetic_id:
+                continue
+            col = assets.cosmetic_color(cosmetic_id)
+            if cosmetic_kind == "hat":
+                pygame.draw.rect(surf, (12, 14, 20), (draw_x + 2, draw_y - 2, 8, 4))
+                pygame.draw.rect(surf, col, (draw_x + 3, draw_y - 3, 6, 3))
+            elif cosmetic_kind == "glasses":
+                pygame.draw.rect(surf, col, (draw_x + 2, draw_y + 4, 3, 2))
+                pygame.draw.rect(surf, col, (draw_x + 6, draw_y + 4, 3, 2))
+                pygame.draw.line(surf, (18, 20, 26), (draw_x + 5, draw_y + 5), (draw_x + 6, draw_y + 5))
+            elif cosmetic_kind == "clothing":
+                pygame.draw.rect(surf, col, (draw_x + 2, draw_y + 9, 7, 7))
+            elif cosmetic_kind == "boots":
+                pygame.draw.rect(surf, col, (draw_x + 1, draw_y + spr.get_height() - 4, 4, 3))
+                pygame.draw.rect(surf, col, (draw_x + 6, draw_y + spr.get_height() - 4, 4, 3))
+
+        if self.melee_timer > 0:
+            ang = self.aim_angle
+            arc = (0.22 - self.melee_timer) / 0.22
+            ang += (arc - 0.5) * 0.9
+            x1 = self.cx + math.cos(ang) * 12 - cam_x
+            y1 = self.cy + math.sin(ang) * 12 - cam_y
+            x2 = self.cx + math.cos(ang) * 30 - cam_x
+            y2 = self.cy + math.sin(ang) * 30 - cam_y
+            pygame.draw.line(surf, (30, 16, 30), (int(x1), int(y1)), (int(x2), int(y2)), 5)
+            pygame.draw.line(surf, (255, 120, 190), (int(x1), int(y1)), (int(x2), int(y2)), 3)
+
         # Overhead distinct Username + Heart Bar (shown for all opponents & teammates!)
         if not is_local and self.camo_timer <= 0:
             nx = int(self.cx - cam_x)
@@ -986,6 +1312,13 @@ class Agent:
             by = ny + 5
             pygame.draw.rect(surf, (12, 14, 22), (bx - 1, by - 1, bw + 2, 4))
             pygame.draw.rect(surf, (245, 52, 74), (bx, by, int(bw * max(0.0, self.hp / self.max_hp)), 2))
+        if self.chat_timer > 0 and self.chat_text:
+            assets.draw_text(surf, self.chat_text, int(self.cx - cam_x), int(self.y - cam_y - 20), (255, 240, 150), size="sm", center=True)
+        if self.drone_active and self.power_active("remote_drone"):
+            dx, dy = int(self.drone_x - cam_x), int(self.drone_y - cam_y)
+            for layer in range(3):
+                pygame.draw.rect(surf, (35 + layer * 12, 60 + layer * 18, 82 + layer * 22), (dx - 7 + layer * 2, dy - 4 - layer, 14 - layer * 4, 8 + layer * 2))
+            pygame.draw.rect(surf, (105, 225, 255), (dx - 4, dy - 2, 8, 4))
 
 
 class Enemy:
@@ -1031,6 +1364,7 @@ class Enemy:
         self.shield_hp = 18 if kind == "shield_guard" else 0
         self.anim = random.uniform(0, 5)
         self.boss_phase = 0
+        self._hit_mask_cache = {}
 
     @property
     def cx(self):
@@ -1044,10 +1378,10 @@ class Enemy:
     def rect(self):
         return pygame.Rect(int(self.x), int(self.y), self.w, self.h)
 
-    def take_damage(self, dmg, source_x, world, attacker_agent=None, ignore_shield=False):
+    def take_damage(self, dmg, source_x, world, attacker_agent=None, ignore_shield=False, shield_contact=False):
         if not self.alive:
             return False
-        if self.shield_hp > 0 and not ignore_shield and (source_x - self.cx) * self.facing > -2:
+        if self.shield_hp > 0 and not ignore_shield and (shield_contact or (source_x - self.cx) * self.facing > -2):
             self.shield_hp = max(0, self.shield_hp - dmg * 2)
             world.audio.play("shield_block", 0.75)
             world.vfx.emit_sparks(self.cx + self.facing * 7, self.cy, 3, 0 if self.facing > 0 else math.pi, 0.7, (80, 160), (110, 210, 255))
@@ -1236,14 +1570,67 @@ class Enemy:
             world.spawn_projectile(-1, "enemy", self.room_id, mx, my, math.cos(ang) * 170.0, math.sin(ang) * 170.0, self.dmg, "bullet", (255, 95, 95))
             world.audio.play("pistol", 0.5)
 
-    def draw(self, surf, cam_x, cam_y, assets, vfx):
-        if not self.alive:
-            return
+    def _body_sprite(self, assets):
         pack = assets.enemy_sprites.get(self.kind, assets.enemy_sprites["guard"])
         side = "r" if (self.facing >= 0 or self.kind == "turret") else "l"
         bank = pack[("flash_" + side) if self.hit_flash > 0 else side]
         idx = int(self.anim * 8) % len(bank) if (abs(self.vx) > 5 or self.kind in ("drone", "boss")) else 0
-        spr = bank[idx]
+        return bank[idx]
+
+    def hit_parts(self, assets, cam_x=0.0, cam_y=0.0):
+        spr = self._body_sprite(assets)
+        x = int(round(self.cx - cam_x - spr.get_width() * 0.5))
+        if self.kind == "turret":
+            y = int(round(self.y - cam_y))
+        elif self.kind == "drone":
+            y = int(round(self.cy - cam_y - spr.get_height() * 0.5))
+        else:
+            y = int(round(self.y + self.h - cam_y - spr.get_height() + 1))
+        parts = [(_surface_mask(self._hit_mask_cache, spr), pygame.Rect(x, y, *spr.get_size()))]
+        if self.shield_hp > 0:
+            stage = "ok" if self.shield_hp > 10 else "critical"
+            shield = assets.shields[stage if self.facing >= 0 else stage + "_l"]
+            sx = int(round(self.cx - cam_x + self.facing * 7 - 5))
+            sy = int(round(self.y + self.h - cam_y - shield.get_height() + 1))
+            parts.append((_surface_mask(self._hit_mask_cache, shield), pygame.Rect(sx, sy, *shield.get_size())))
+        return parts
+
+    def hit_test_point(self, x, y, assets, cam_x=0.0, cam_y=0.0):
+        px, py = int(x - cam_x), int(y - cam_y)
+        for mask, rect in self.hit_parts(assets, cam_x, cam_y):
+            ox, oy = px - rect.x, py - rect.y
+            if 0 <= ox < rect.w and 0 <= oy < rect.h and mask.get_at((ox, oy)):
+                return True
+        return False
+
+    def collision_region_at(self, x, y, assets, cam_x=0.0, cam_y=0.0):
+        px, py = int(x - cam_x), int(y - cam_y)
+        parts = self.hit_parts(assets, cam_x, cam_y)
+        for mask, rect in reversed(parts[1:]):
+            ox, oy = px - rect.x, py - rect.y
+            if 0 <= ox < rect.w and 0 <= oy < rect.h and mask.get_at((ox, oy)):
+                return "shield"
+        if not parts:
+            return None
+        mask, rect = parts[0]
+        ox, oy = px - rect.x, py - rect.y
+        if not (0 <= ox < rect.w and 0 <= oy < rect.h and mask.get_at((ox, oy))):
+            return None
+        rx = ox / max(1, rect.w)
+        ry = oy / max(1, rect.h)
+        if ry < 0.27:
+            return "head"
+        if ry >= 0.76 or rx < 0.20 or rx > 0.80:
+            return "limb"
+        return "torso"
+
+    def hit_overlaps(self, other, assets, cam_x=0.0, cam_y=0.0):
+        return _masks_overlap(self.hit_parts(assets, cam_x, cam_y), other.hit_parts(assets, cam_x, cam_y))
+
+    def draw(self, surf, cam_x, cam_y, assets, vfx):
+        if not self.alive:
+            return
+        spr = self._body_sprite(assets)
 
         # Exact flush ground alignment for enemies too!
         sx = int(round(self.cx - cam_x - spr.get_width() * 0.5))

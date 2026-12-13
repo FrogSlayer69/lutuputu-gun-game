@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lutuputu Admin</title>
+<style>
+  :root{color-scheme:dark;font:15px Consolas,monospace;background:#0b0d16;color:#eef5ff}body{max-width:780px;margin:36px auto;padding:0 18px}h1{color:#00e4ff}section{border:1px solid #445882;background:#101421;padding:18px;margin:16px 0;border-radius:6px}input,textarea,button{font:inherit;color:inherit;background:#171e30;border:1px solid #536b9a;border-radius:4px;padding:9px;margin:4px}input{min-width:220px}textarea{box-sizing:border-box;width:100%;min-height:120px}button{cursor:pointer;color:#8fffd0}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#b7caff}.hidden{display:none}.error{color:#ff7786}.ok{color:#76f5aa}
+</style>
+<h1>LUTUPUTU / ADMIN</h1>
+<p>One-time email code access. Admin controls are protected by a short-lived session.</p>
+<section id="login">
+  <label>Email <input id="email" type="email" autocomplete="email"></label>
+  <button id="send">Send code</button>
+  <label>6-digit code <input id="code" inputmode="numeric" maxlength="6" autocomplete="one-time-code"></label>
+  <button id="verify">Sign in</button>
+  <p id="loginStatus"></p>
+</section>
+<main id="console" class="hidden">
+  <section><h2>Service status</h2><pre id="status">Loading…</pre></section>
+  <section><h2>Game save controls</h2><input id="saveKey" value="global"><textarea id="saveData">{}</textarea><button id="loadSave">Load state</button><button id="writeSave">Save state</button><p id="saveStatus"></p></section>
+  <section><h2>Announcement</h2><input id="newsTitle" placeholder="Title"><textarea id="newsBody" placeholder="Message"></textarea><button id="publishNews">Publish</button><p id="newsStatus"></p></section>
+  <button id="logout">Sign out</button>
+</main>
+<script>
+const $=id=>document.getElementById(id), tokenKey="lutu_admin_session";
+const session=()=>localStorage.getItem(tokenKey)||"";
+async function api(path,body){const response=await fetch(path,{method:body===undefined?"GET":"POST",headers:{"Content-Type":"application/json",...(session()?{Authorization:"Bearer "+session()}:{})},...(body===undefined?{}:{body:JSON.stringify(body)})});const data=await response.json().catch(()=>({error:"Invalid server response"}));if(!response.ok)throw Error(data.error||response.statusText);return data;}
+function showError(el,error){el.textContent=error.message;el.className="error";}
+async function openConsole(){const data=await api("/api/admin/state");$("login").classList.add("hidden");$("console").classList.remove("hidden");$("status").textContent=JSON.stringify(data,null,2);}
+$("send").onclick=async()=>{try{await api("/api/admin/request-code",{email:$("email").value});$("loginStatus").textContent="Code sent. Check the admin inbox.";$("loginStatus").className="ok";}catch(e){showError($("loginStatus"),e);}};
+$("verify").onclick=async()=>{try{const result=await api("/api/admin/verify-code",{email:$("email").value,code:$("code").value});localStorage.setItem(tokenKey,result.session);await openConsole();}catch(e){showError($("loginStatus"),e);}};
+$("loadSave").onclick=async()=>{try{const result=await api("/api/admin/state");$("saveData").value=JSON.stringify(result.saves?.[$("saveKey").value]||{},null,2);$("saveStatus").textContent="Loaded";}catch(e){showError($("saveStatus"),e);}};
+$("writeSave").onclick=async()=>{try{const state=JSON.parse($("saveData").value);await api("/api/admin/save",{key:$("saveKey").value,state});$("saveStatus").textContent="Saved";$("saveStatus").className="ok";}catch(e){showError($("saveStatus"),e);}};
+$("publishNews").onclick=async()=>{try{await api("/api/admin/announcement",{title:$("newsTitle").value,body:$("newsBody").value});$("newsStatus").textContent="Published";$("newsStatus").className="ok";}catch(e){showError($("newsStatus"),e);}};
+$("logout").onclick=()=>{localStorage.removeItem(tokenKey);location.reload();};
+if(session())openConsole().catch(()=>localStorage.removeItem(tokenKey));
+</script>
+</html>

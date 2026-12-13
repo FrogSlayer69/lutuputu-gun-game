@@ -2,11 +2,13 @@
 import json
 import os
 import sys
+import uuid
 import pygame
+from src.meta import COSMETIC_BY_ID, COSMETIC_SLOTS, rank_name
 
 GAME_TITLE = "LUTUPUTU GUN GAME"
 GAME_SUBTITLE = "CONTRA x MISSION IMPOSSIBLE III x MINI MILITIA"
-CREDITS_TEXT = "Developed by Omio Kun & Shahriar Khadem"
+CREDITS_TEXT = "Developed by Omio & Pallab"
 VERSION = "3.0.0"
 
 INTERNAL_W = 480
@@ -15,6 +17,7 @@ WINDOW_W = 960
 WINDOW_H = 540
 TILE_SIZE = 16
 FPS = 60
+FIXED_DT = 1.0 / FPS
 
 IS_WEB = sys.platform == "emscripten"
 
@@ -67,6 +70,12 @@ MP_GAME_MODES = [
     {"id": "sniper", "name": "SNIPER & RAIL", "desc": "Hyper Railgun + Tesla Arc + Jetpack Dogfights!"},
     {"id": "heavy", "name": "HEAVY CHAOS", "desc": "RPG-7 + Flamethrower + Minigun + Plasma Mayhem!"},
     {"id": "spy", "name": "MI3 SPY OPS", "desc": "Sidearms, Riot Shields, Optical Camo & Lasers!"},
+    {"id": "hack", "name": "CONTESTED HACK", "desc": "Hold the contested node to claim it for your team!"},
+    {"id": "doors", "name": "DOORS ARENA", "desc": "Classic combat across a map with extra room links."},
+    {"id": "jet_bombing", "name": "JET BOMBING", "desc": "Read the warning zone and dodge the bombing runs!"},
+    {"id": "dismantle_bombs", "name": "DISMANTLE BOMBS", "desc": "Plant at the enemy base; the defender must defuse!"},
+    {"id": "pass_bomb", "name": "PASS THE BOMB", "desc": "Tag an opponent with the live bomb before it blows!"},
+    {"id": "drones", "name": "DRONE ASSAULT", "desc": "Deploy remote attack drones; opponents can shoot them down."},
 ]
 MP_MODE_BY_ID = {m["id"]: m for m in MP_GAME_MODES}
 MP_DURATION_OPTIONS = [60, 120, 210, 300, 480]  # 1:00, 2:00, 3:30, 5:00, 8:00
@@ -84,6 +93,9 @@ DEFAULT_MOBILE_LAYOUT = {
     "door": {"x": 240, "y": 226, "r": 16, "label": "DOOR"},
     "power": {"x": 348, "y": 174, "r": 15, "label": "PWR"},
     "weapon": {"x": 308, "y": 226, "r": 14, "label": "GUN"},
+    "grenade": {"x": 270, "y": 142, "r": 13, "label": "GRN"},
+    "mine": {"x": 236, "y": 142, "r": 13, "label": "MINE"},
+    "dash": {"x": 202, "y": 142, "r": 13, "label": "DASH"},
 }
 
 # Default Remappable Keybinds
@@ -98,9 +110,12 @@ DEFAULT_KEYBINDS = {
     "door": pygame.K_e,
     "shield": pygame.K_f,
     "power": pygame.K_q,
-    "cycle_power": pygame.K_TAB,
     "shoot": pygame.K_j,
     "next_gun": pygame.K_r,
+    "dash": pygame.K_x,
+    "grenade": pygame.K_g,
+    "mine": pygame.K_m,
+    "chat": pygame.K_t,
 }
 
 KEYBIND_LABELS = [
@@ -114,9 +129,11 @@ KEYBIND_LABELS = [
     ("door", "GO THRU DOOR / HACK"),
     ("shield", "POLICE SHIELD"),
     ("power", "USE POWER"),
-    ("cycle_power", "SWITCH POWER"),
     ("shoot", "SHOOT"),
     ("next_gun", "SWITCH WEAPON"),
+    ("dash", "DASH"),
+    ("grenade", "THROW GRENADE"),
+    ("mine", "PLACE MINE"),
 ]
 
 # 9 Distinct Weapons (Contra + MI3 + Heavy Specials + Flamethrower + RPG)
@@ -268,7 +285,29 @@ WEAPON_ORDER = [
     "tesla",
     "minigun",
     "plasma",
+    "gravity",
+    "portal",
+    "katana",
+    "sniper",
+    "bombing",
+    "seeker",
+    "laser",
+    "net",
+    "fireworks",
 ]
+
+# Additions preserve the original firearm specs and their established behavior.
+WEAPONS.update({
+    "gravity": {"name": "VECTOR GRAVITY CANNON", "short": "GRAVITY", "cooldown": 0.16, "damage": 0, "speed": 0.0, "ammo": 90, "spread": 0, "pellets": 1, "color": (105, 215, 255), "recoil": 0, "shake": 0.5, "kind": "gravity", "one_handed": False},
+    "portal": {"name": "LINK PORTAL PROJECTOR", "short": "PORTAL", "cooldown": 0.20, "damage": 0, "speed": 0.0, "ammo": 3, "spread": 0, "pellets": 1, "color": (185, 100, 255), "recoil": 0, "shake": 0.4, "kind": "portal", "one_handed": False},
+    "katana": {"name": "NEON KATANA", "short": "KATANA", "cooldown": 0.45, "damage": 20, "speed": 0, "ammo": -1, "spread": 0, "pellets": 1, "color": (255, 100, 170), "recoil": 0, "shake": 1.0, "kind": "melee", "one_handed": True},
+    "sniper": {"name": "LONGSHOT SNIPER", "short": "SNIPER", "cooldown": 0.90, "damage": 6, "speed": 590.0, "ammo": 12, "spread": 0.0, "pellets": 1, "color": (190, 245, 255), "recoil": 85.0, "shake": 4.5, "kind": "sniper", "one_handed": False},
+    "bombing": {"name": "ARC BOMB LAUNCHER", "short": "ARC-BOMB", "cooldown": 0.75, "damage": 8, "speed": 250.0, "ammo": 10, "spread": 0.02, "pellets": 1, "color": (255, 160, 60), "recoil": 34.0, "shake": 3.0, "kind": "bomb_arc", "one_handed": False},
+    "seeker": {"name": "SEEKER ROCKET", "short": "SEEKER", "cooldown": 1.0, "damage": 12, "speed": 175.0, "ammo": 1, "spread": 0.0, "pellets": 1, "color": (255, 95, 70), "recoil": 65.0, "shake": 5.0, "kind": "seeker", "one_handed": False},
+    "laser": {"name": "REDLINE LASER", "short": "LASER", "cooldown": 0.62, "damage": 8, "speed": 720.0, "ammo": 5, "spread": 0.0, "pellets": 1, "color": (255, 40, 80), "recoil": 20.0, "shake": 2.0, "kind": "laser", "one_handed": False},
+    "net": {"name": "KINETIC NET LAUNCHER", "short": "NET", "cooldown": 0.72, "damage": 0, "speed": 270.0, "ammo": 8, "spread": 0.0, "pellets": 1, "color": (110, 245, 180), "recoil": 10.0, "shake": 0.8, "kind": "net", "one_handed": False},
+    "fireworks": {"name": "STARBURST FIREWORKS", "short": "FIREWORKS", "cooldown": 0.48, "damage": 7, "speed": 320.0, "ammo": 18, "spread": 0.02, "pellets": 1, "color": (255, 95, 220), "recoil": 12.0, "shake": 1.4, "kind": "fireworks", "one_handed": False},
+})
 
 # 10 Tactical & Contra Powers
 POWERS = [
@@ -372,6 +411,26 @@ POWERS = [
         "passive": False,
         "desc": "Launches 5 heat-seeking micro-missiles from shoulder pod!",
     },
+    {
+        "id": "invisibility",
+        "name": "GHOST VEIL",
+        "short": "INVIS",
+        "color": (120, 255, 205),
+        "cooldown": 18.0,
+        "duration": 4.5,
+        "passive": False,
+        "desc": "A short invisibility burst for a clean escape.",
+    },
+    {
+        "id": "remote_drone",
+        "name": "REMOTE STRIKE DRONE",
+        "short": "DRONE",
+        "color": (105, 225, 255),
+        "cooldown": 22.0,
+        "duration": 8.0,
+        "passive": False,
+        "desc": "Pilot a small attack drone while your fighter holds position.",
+    },
 ]
 
 POWER_BY_ID = {p["id"]: p for p in POWERS}
@@ -397,6 +456,19 @@ class Settings:
         self.mobile_scale = 1.0
         self.mobile_opacity = 0.68
         self.mobile_layout = _copy_default_mobile_layout()
+        self.profile = {
+            "player_id": uuid.uuid4().hex,
+            "player_token": uuid.uuid4().hex,
+            "rating": 1000,
+            "rank": "SCOUT",
+            "currency": 500,
+            "games_played": 0,
+            "wins": 0,
+            "tournament_id": 0,
+            "owned_cosmetics": ["hat_00", "clothing_00", "boots_00", "glasses_00"],
+            "equipped_cosmetics": {slot: f"{slot}_00" for slot in COSMETIC_SLOTS},
+            "friends": [],
+        }
         self.settings_path = os.path.join("data", "settings.json")
         self.load()
 
@@ -414,6 +486,7 @@ class Settings:
             "mobile_scale": self.mobile_scale,
             "mobile_opacity": self.mobile_opacity,
             "mobile_layout": self.mobile_layout,
+            "profile": self.profile,
         }
 
     def apply_dict(self, data):
@@ -448,12 +521,33 @@ class Settings:
                         "r": max(11, min(46, int(ml[k].get("r", dflt["r"])))),
                         "label": dflt["label"],
                     }
+        profile = data.get("profile", {})
+        if isinstance(profile, dict):
+            self.profile["player_id"] = str(profile.get("player_id", self.profile["player_id"]))[:48] or self.profile["player_id"]
+            self.profile["player_token"] = str(profile.get("player_token", self.profile["player_token"]))[:64] or self.profile["player_token"]
+            self.profile["rating"] = max(0, min(4000, int(profile.get("rating", self.profile["rating"]))))
+            self.profile["rank"] = rank_name(self.profile["rating"])
+            self.profile["currency"] = max(0, min(2_000_000_000, int(profile.get("currency", self.profile["currency"]))))
+            self.profile["games_played"] = max(0, int(profile.get("games_played", self.profile["games_played"])))
+            self.profile["wins"] = max(0, int(profile.get("wins", self.profile["wins"])))
+            self.profile["tournament_id"] = max(0, min(2_000_000_000, int(profile.get("tournament_id", 0))))
+            owned = profile.get("owned_cosmetics", self.profile["owned_cosmetics"])
+            self.profile["owned_cosmetics"] = [str(cid) for cid in owned if cid in COSMETIC_BY_ID][:100] if isinstance(owned, list) else list(self.profile["owned_cosmetics"])
+            if not self.profile["owned_cosmetics"]:
+                self.profile["owned_cosmetics"] = ["hat_00", "clothing_00", "boots_00", "glasses_00"]
+            equipped = profile.get("equipped_cosmetics", {})
+            if isinstance(equipped, dict):
+                for slot in COSMETIC_SLOTS:
+                    cid = str(equipped.get(slot, ""))
+                    self.profile["equipped_cosmetics"][slot] = cid if cid in self.profile["owned_cosmetics"] and COSMETIC_BY_ID[cid]["slot"] == slot else ""
+            friends = profile.get("friends", self.profile["friends"])
+            self.profile["friends"] = [str(name).strip()[:16] for name in friends if str(name).strip()][:40] if isinstance(friends, list) else []
 
     def load(self):
         try:
             if IS_WEB:
                 import platform
-                raw = platform.window.localStorage.getItem("lutuputu_settings_v2") or platform.window.localStorage.getItem("lutuputu_settings_v1")
+                raw = platform.window.localStorage.getItem("lutuputu_settings_v3") or platform.window.localStorage.getItem("lutuputu_settings_v2") or platform.window.localStorage.getItem("lutuputu_settings_v1")
                 if raw:
                     self.apply_dict(json.loads(raw))
             elif os.path.exists(self.settings_path):
@@ -467,7 +561,7 @@ class Settings:
         try:
             if IS_WEB:
                 import platform
-                platform.window.localStorage.setItem("lutuputu_settings_v2", payload)
+                platform.window.localStorage.setItem("lutuputu_settings_v3", payload)
             else:
                 os.makedirs(os.path.dirname(self.settings_path), exist_ok=True)
                 with open(self.settings_path, "w", encoding="utf-8") as f:
@@ -492,7 +586,9 @@ class Settings:
         self.save()
 
     def key_name(self, action):
-        code = self.keybinds.get(action, DEFAULT_KEYBINDS[action])
+        code = self.keybinds.get(action, DEFAULT_KEYBINDS.get(action))
+        if code is None:
+            return "SCROLL"
         name = pygame.key.name(code).upper()
         replacements = {
             "LEFT SHIFT": "L-SHIFT",

@@ -8,7 +8,8 @@ import json
 import math
 import os
 import pygame
-from src.config import TILE_SIZE, INTERNAL_W, INTERNAL_H, PLAYER_CHARACTERS
+from src.config import TILE_SIZE, INTERNAL_W, INTERNAL_H, PLAYER_CHARACTERS, WEAPONS
+from src.meta import COSMETIC_BY_ID
 
 
 def add_pixel_outline(surf, outline_color=(10, 12, 20)):
@@ -60,6 +61,9 @@ class AssetBank:
         self.tiles = self._build_tiles()
         self.shields = self._build_shields()
         self.guns = self._build_guns()
+        for wid, spec in WEAPONS.items():
+            if wid not in self.guns:
+                self.guns[wid] = self._build_extra_gun(spec)
         self._gun_rot_cache = {}
         self._bg_cache = {}
         self.agent_cache = {}
@@ -543,6 +547,50 @@ class AssetBank:
         guns["plasma"] = finish(s)
 
         return guns
+
+    @staticmethod
+    def _build_extra_gun(spec):
+        """Distinct small pixel silhouettes for expansion weapons."""
+        col = tuple(spec["color"])
+        dark = (20, 24, 36)
+        surf = pygame.Surface((20, 10), pygame.SRCALPHA)
+        kind = spec["kind"]
+        if kind == "melee":
+            pygame.draw.line(surf, dark, (2, 8), (16, 1), 4)
+            pygame.draw.line(surf, col, (4, 7), (18, 0), 2)
+            pygame.draw.line(surf, (255, 240, 210), (15, 2), (18, 0), 1)
+        elif kind == "portal":
+            pygame.draw.rect(surf, dark, (1, 3, 16, 4))
+            pygame.draw.rect(surf, col, (4, 2, 12, 3))
+            pygame.draw.circle(surf, (90, 220, 255), (17, 4), 3)
+        elif kind == "gravity":
+            pygame.draw.rect(surf, dark, (1, 3, 16, 5))
+            pygame.draw.rect(surf, col, (3, 2, 12, 4))
+            pygame.draw.circle(surf, (245, 250, 255), (15, 4), 2)
+        elif kind == "net":
+            pygame.draw.rect(surf, dark, (1, 3, 13, 4))
+            pygame.draw.rect(surf, col, (3, 2, 12, 3))
+            for x in range(6, 16, 3):
+                pygame.draw.line(surf, (220, 255, 235), (x, 1), (x, 8), 1)
+        elif kind in ("sniper", "laser"):
+            pygame.draw.rect(surf, dark, (0, 3, 18, 4))
+            pygame.draw.rect(surf, col, (2, 2, 14, 3))
+            pygame.draw.line(surf, (240, 250, 255), (15, 3), (19, 3), 1)
+            pygame.draw.rect(surf, dark, (6, 6, 2, 3))
+        elif kind in ("bomb_arc", "missile"):
+            pygame.draw.rect(surf, dark, (1, 3, 15, 4))
+            pygame.draw.rect(surf, col, (3, 2, 10, 3))
+            pygame.draw.polygon(surf, (255, 225, 120), [(14, 3), (19, 5), (14, 7)])
+        else:
+            pygame.draw.rect(surf, dark, (1, 2, 16, 6))
+            pygame.draw.rect(surf, col, (3, 3, 12, 3))
+            pygame.draw.rect(surf, dark, (7, 6, 3, 3))
+        return add_pixel_outline(surf)
+
+    @staticmethod
+    def cosmetic_color(cosmetic_id):
+        item = COSMETIC_BY_ID.get(str(cosmetic_id))
+        return tuple(item["color"]) if item else (205, 215, 235)
 
     def get_agent_frames(self, char_or_color):
         """Build 8 distinct playable Character archetypes pre-baked for Right, Left, and Hit-Flash!

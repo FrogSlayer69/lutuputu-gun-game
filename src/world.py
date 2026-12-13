@@ -14,6 +14,7 @@ from src.config import (
     PALETTE,
     SHIELD_MAX_DURABILITY,
     JETPACK_MAX_FUEL,
+    FIXED_DT,
     WEAPONS,
     WEAPON_ORDER,
     POWERS,
@@ -21,7 +22,7 @@ from src.config import (
     MP_MODE_BY_ID,
 )
 from src.entities import Projectile, Agent, Enemy
-from src.vfx import LightningArc, Shockwave
+from src.vfx import LightningArc, Shockwave, PixelParticle
 
 
 class MiniPerson:
@@ -120,18 +121,39 @@ class Room:
         self.id = int(data["id"])
         self.name = data.get("name", f"HALL {self.id + 1}")
         self.theme = data.get("theme", "facility")
-        self.cols = int(data["cols"])
-        self.rows = int(data["rows"])
-        self.grid = [list(row) for row in data["grid"]]
+        self.cols = max(3, int(data["cols"]))
+        self.rows = max(3, int(data["rows"]))
+        source_grid = data.get("grid", [])
+        if not isinstance(source_grid, list):
+            source_grid = []
+        self.grid = []
+        for ty in range(self.rows):
+            source_row = source_grid[ty] if ty < len(source_grid) and isinstance(source_grid[ty], list) else []
+            row = []
+            for tile in source_row[:self.cols]:
+                try:
+                    row.append(int(tile))
+                except (TypeError, ValueError):
+                    row.append(1)
+            row.extend([1] * (self.cols - len(row)))
+            self.grid.append(row)
+        # Rooms use doors for transitions, so open side/bottom edges are malformed
+        # geometry. Keep open skies on the top edge for outdoor maps.
+        for row in self.grid:
+            row[0] = row[-1] = 1
+        self.grid[-1] = [1] * self.cols
         self.pixel_w = self.cols * TILE_SIZE
         self.pixel_h = self.rows * TILE_SIZE
 
         self.doors = [dict(d) for d in data.get("doors", [])]
         self.lasers = [dict(l) for l in data.get("lasers", [])]
         self.terminals = [dict(t) for t in data.get("terminals", [])]
-        self.barrels = [{"x": float(b["x"]), "y": float(b["y"]), "hp": 3, "alive": True} for b in data.get("barrels", [])]
+        self.barrels = [{"x": float(b["x"]), "y": float(b["y"]), "hp": 3, "alive": True, "vx": 0.0, "vy": 0.0} for b in data.get("barrels", [])]
         self.spawns = [tuple(s) for s in data.get("spawns", [(32, self.pixel_h - 48)])]
         self.pickups = [dict(p, alive=True, timer=0.0, bob=random.uniform(0, 6.2)) for p in data.get("pickups", [])]
+        self.ropes = [dict(r) for r in data.get("ropes", [])]
+        if not self.ropes:
+            self.ropes = [{"x": self.pixel_w * 0.62, "y1": 48.0, "y2": self.pixel_h - 28.0}]
         self.exit_door = dict(data["exit_door"]) if data.get("exit_door") else None
 
         # Scenic CC0 props & animated Mini-People!
@@ -331,12 +353,36 @@ class CombatWorld:
         self.agents = {}
         self.enemies = []
         self.projectiles = []
+        self.portals = []
+        self.mines = []
+        self.cosmetic_drops = []
+        self.chat_messages = []
+        self.hide_boxes = []
+        self.hack_progress = {0: 0.0, 1: 0.0}
+        self.hack_radius = 32.0
+        start_room_id = int(level_data.get("start_room", min(self.rooms)))
+        start_room = self.rooms.get(start_room_id, self.rooms[min(self.rooms)])
+        self.hack_node = (start_room.id, start_room.pixel_w * 0.5, start_room.pixel_h - 32.0)
+        self.mode_bomb_site = (start_room.id, start_room.pixel_w - 40.0, start_room.pixel_h - 28.0)
+        self.mode_bomb = {"planted": False, "timer": 0.0, "team": 0, "progress": 0.0}
+        self.pass_bomb_holder = 0
+        self.pass_bomb_timer = 12.0
+        self.jet_warning = None
+        self.next_jet_bomb = 14.0
+        self.next_medkit_spawn = random.uniform(12.0, 18.0)
+        self.next_grenade_spawn = random.uniform(23.0, 34.0)
+        self.next_steel_umbrella_spawn = random.uniform(58.0, 82.0)
+        for rid, room in self.rooms.items():
+            self.hide_boxes.append({"id": rid, "room": rid, "x": room.pixel_w * 0.5 - 8, "y": room.pixel_h - 32, "hp": 3, "alive": True, "occupant": None})
+        if self.game_mode == "doors":
+            self._add_extra_door_links()
         self.next_proj_id = 1
         self.next_enemy_id = 1
 
         self.cam_x = 0.0
         self.cam_look_x = 0.0
         self.cam_y = 0.0
+        self._render_previous = {"agents": {}, "enemies": {}, "projectiles": {}, "camera": (0.0, 0.0)}
         self.room_wipe_timer = 0.0
         self.room_wipe_label = ""
         self.clock_time = 0.0
@@ -372,6 +418,9 @@ class CombatWorld:
             slot_id, name, color, sx, sy, room_id=start_room, lives=eff_lives,
             is_bot=is_bot, is_remote=is_remote, char_idx=char_idx,
         )
+        if slot_id == self.local_slot:
+            profile = getattr(self.settings, "profile", {})
+            ag.cosmetics = dict(profile.get("equipped_cosmetics", {}))
         if self.mode == "multiplayer":
             ag.give_power("spread_bullet")
             ag.give_power("phase_dash")
@@ -381,6 +430,21 @@ class CombatWorld:
         if slot_id == self.local_slot:
             self.snap_camera_to(ag)
         return ag
+
+    def _add_extra_door_links(self):
+        """Add safe, paired room shortcuts for the dedicated Doors arena mode."""
+        room_ids = sorted(self.rooms)
+        if len(room_ids) < 2:
+            return
+        for index, rid in enumerate(room_ids):
+            target = room_ids[(index + 1) % len(room_ids)]
+            room, dest = self.rooms[rid], self.rooms[target]
+            did = f"arena_link_{rid}_{target}"
+            back = f"arena_link_{target}_{rid}"
+            if not any(d.get("id") == did for d in room.doors):
+                room.doors.append({"id": did, "x": room.pixel_w * 0.50 - 10, "y": room.pixel_h - 54, "target_room": target, "target_door": back, "label": "FAST LINK", "color": (100, 235, 255)})
+            if not any(d.get("id") == back for d in dest.doors):
+                dest.doors.append({"id": back, "x": dest.pixel_w * 0.32 - 10, "y": dest.pixel_h - 54, "target_room": rid, "target_door": did, "label": "FAST LINK", "color": (100, 235, 255)})
 
     def is_near_interactable(self, agent):
         if not agent or not agent.alive:
@@ -458,6 +522,227 @@ class CombatWorld:
             })
         return p
 
+    def fire_laser(self, agent, mx, my, angle, damage, from_network=False):
+        """Short, limited-charge hitscan beam that stops at the first wall."""
+        room = self.rooms[agent.room_id]
+        ex, ey = mx, my
+        distance = 0
+        for distance in range(0, 361, 2):
+            px = mx + math.cos(angle) * distance
+            py = my + math.sin(angle) * distance
+            if px < 0 or py < 0 or px >= room.pixel_w or py >= room.pixel_h or room.is_solid_px(px, py):
+                break
+            ex, ey = px, py
+        targets = self.enemies if self.mode in ("singleplayer", "editor_test") else self.agents.values()
+        for target in targets:
+            if not target.alive or target.room_id != agent.room_id or target is agent:
+                continue
+            if self.mode == "multiplayer" and target.slot_id == agent.slot_id:
+                continue
+            for step in range(0, max(1, distance), 2):
+                hx = mx + math.cos(angle) * step
+                hy = my + math.sin(angle) * step
+                if target.hit_test_point(hx, hy, self.assets, self.cam_x, self.cam_y):
+                    dealt = damage
+                    if isinstance(target, Agent):
+                        region = target.body_region_at(hx, hy, self.assets, self.cam_x, self.cam_y)
+                        dealt = max(1, int(damage * {"head": 3.0, "torso": 1.0, "limb": 0.7}[region]))
+                        target.take_damage(dealt, hx, self, attacker_slot=agent.slot_id, ignore_shield=not target.shield_blocks_point(hx, hy, self.assets, self.cam_x, self.cam_y))
+                    else:
+                        target.take_damage(dealt, hx, self, attacker_agent=agent, ignore_shield=not self._enemy_shield_blocks(target, hx, hy))
+                    break
+        if self.local_agent and agent.room_id == self.local_agent.room_id:
+            self.vfx.arcs.append(LightningArc(mx, my, ex, ey, color=(255, 35, 90), life=0.12, jitter=0.7))
+            self.vfx.emit_sparks(ex, ey, 4, angle + math.pi, 0.5, (80, 160), (255, 45, 95))
+        if not agent.is_remote and not from_network and self.mode == "multiplayer":
+            self.net_events_out.append({"t": "laser", "slot": agent.slot_id, "room": agent.room_id, "mx": round(mx, 1), "my": round(my, 1), "ang": round(angle, 3), "dmg": damage})
+
+    def _enemy_shield_blocks(self, enemy, x, y):
+        parts = enemy.hit_parts(self.assets, self.cam_x, self.cam_y)
+        if enemy.shield_hp <= 0 or len(parts) < 2:
+            return False
+        mask, rect = parts[-1]
+        px, py = int(x - self.cam_x) - rect.x, int(y - self.cam_y) - rect.y
+        return 0 <= px < rect.w and 0 <= py < rect.h and bool(mask.get_at((px, py)))
+
+    def apply_gravity_field(self, agent, push=False, from_network=False):
+        """Directional tractor/repulsor field that changes motion without dealing damage."""
+        angle = agent.aim_angle
+        ux, uy = math.cos(angle), math.sin(angle)
+        origin_x, origin_y = agent.cx + ux * 10, agent.cy + uy * 4
+        sign = 1.0 if push else -1.0
+        radius = 150.0
+        for target in list(self.agents.values()) + self.enemies:
+            if not target.alive or target.room_id != agent.room_id or target is agent:
+                continue
+            if isinstance(target, Agent) and (target.is_remote or target.hidden_box_id is not None):
+                continue
+            dx, dy = target.cx - origin_x, target.cy - origin_y
+            distance = math.hypot(dx, dy)
+            if distance > radius or distance < 1.0 or (dx * ux + dy * uy) / distance < 0.45:
+                continue
+            strength = 520.0 * (1.0 - distance / radius) * sign
+            target.vx += (dx / distance) * strength * FIXED_DT
+            target.vy += (dy / distance) * strength * FIXED_DT
+        room = self.rooms[agent.room_id]
+        for barrel in room.barrels:
+            if not barrel["alive"]:
+                continue
+            dx, dy = barrel["x"] + 6 - origin_x, barrel["y"] + 8 - origin_y
+            distance = math.hypot(dx, dy)
+            if 1 < distance < radius and (dx * ux + dy * uy) / distance > 0.35:
+                strength = 360.0 * (1.0 - distance / radius) * sign
+                barrel["vx"] = barrel.get("vx", 0.0) + dx / distance * strength * FIXED_DT
+                barrel["vy"] = barrel.get("vy", 0.0) + dy / distance * strength * FIXED_DT
+        for projectile in self.projectiles:
+            if not projectile.alive or projectile.room_id != agent.room_id or projectile.owner_id == agent.slot_id:
+                continue
+            dx, dy = projectile.x - origin_x, projectile.y - origin_y
+            distance = math.hypot(dx, dy)
+            if 1 < distance < radius and (dx * ux + dy * uy) / distance > 0.25:
+                strength = 480.0 * (1.0 - distance / radius) * sign
+                projectile.vx += dx / distance * strength * FIXED_DT
+                projectile.vy += dy / distance * strength * FIXED_DT
+        if not agent.is_remote and not from_network and self.mode == "multiplayer":
+            self.net_events_out.append({"t": "gravity", "slot": agent.slot_id, "room": agent.room_id, "x": round(origin_x, 1), "y": round(origin_y, 1), "ang": round(angle, 3), "push": bool(push)})
+
+    def fire_portal(self, agent, mx, my, angle, from_network=False):
+        room = self.rooms[agent.room_id]
+        x = y = None
+        for distance in range(0, 361, 2):
+            px, py = mx + math.cos(angle) * distance, my + math.sin(angle) * distance
+            if px < 0 or py < 0 or px >= room.pixel_w or py >= room.pixel_h or room.is_solid_px(px, py):
+                if 0 <= px < room.pixel_w and 0 <= py < room.pixel_h:
+                    x, y = px - math.cos(angle) * 2, py - math.sin(angle) * 2
+                break
+        if x is None:
+            self.vfx.add_text(agent.cx, agent.y - 12, "PORTAL NEEDS A WALL", (255, 160, 90))
+            return False
+        owned = [p for p in self.portals if p["owner"] == agent.slot_id and p["room"] == agent.room_id]
+        if len(owned) >= 2:
+            oldest = min(owned, key=lambda p: p["created"])
+            self.portals.remove(oldest)
+        portal = {"owner": agent.slot_id, "room": agent.room_id, "x": x, "y": y, "angle": (angle + math.pi) % math.tau, "created": self.clock_time, "color": tuple(agent.color)}
+        self.portals.append(portal)
+        if not agent.is_remote and not from_network and self.mode == "multiplayer":
+            self.net_events_out.append({"t": "portal", "slot": agent.slot_id, "room": agent.room_id, "x": round(x, 1), "y": round(y, 1), "ang": round(portal["angle"], 3), "col": list(agent.color)})
+        return True
+
+    def _portal_pair(self, portal):
+        pair = [p for p in self.portals if p["owner"] == portal["owner"] and p["room"] == portal["room"]]
+        return next((p for p in pair if p is not portal), None)
+
+    def _teleport_agent(self, agent):
+        if getattr(agent, "portal_cooldown", 0.0) > 0:
+            return
+        for portal in self.portals:
+            if portal["room"] != agent.room_id or math.hypot(agent.cx - portal["x"], agent.cy - portal["y"]) > 9.0:
+                continue
+            exit_portal = self._portal_pair(portal)
+            if not exit_portal:
+                continue
+            rotation = exit_portal["angle"] - portal["angle"] + math.pi
+            c, s = math.cos(rotation), math.sin(rotation)
+            vx, vy = agent.vx, agent.vy
+            agent.vx, agent.vy = vx * c - vy * s, vx * s + vy * c
+            agent.x = exit_portal["x"] + math.cos(exit_portal["angle"]) * 12 - agent.w * 0.5
+            agent.y = exit_portal["y"] + math.sin(exit_portal["angle"]) * 12 - agent.h * 0.5
+            agent.portal_cooldown = 0.45
+            if not agent.is_remote and self.mode == "multiplayer":
+                self.net_events_out.append({"t": "door", "slot": agent.slot_id, "room": agent.room_id, "x": round(agent.x, 1), "y": round(agent.y, 1)})
+            return
+
+    def _teleport_projectile(self, projectile):
+        for portal in self.portals:
+            if portal["room"] != projectile.room_id or portal["owner"] != projectile.owner_id or math.hypot(projectile.x - portal["x"], projectile.y - portal["y"]) > 7.0:
+                continue
+            exit_portal = self._portal_pair(portal)
+            if not exit_portal:
+                continue
+            rotation = exit_portal["angle"] - portal["angle"] + math.pi
+            c, s = math.cos(rotation), math.sin(rotation)
+            vx, vy = projectile.vx, projectile.vy
+            projectile.vx, projectile.vy = vx * c - vy * s, vx * s + vy * c
+            projectile.x = exit_portal["x"] + math.cos(exit_portal["angle"]) * 10
+            projectile.y = exit_portal["y"] + math.sin(exit_portal["angle"]) * 10
+            return
+
+    def swing_katana(self, agent, angle, from_network=False):
+        """Damage only if the drawn blade segment overlaps a non-transparent target pixel."""
+        samples = []
+        for distance in range(12, 31, 2):
+            px = agent.cx + math.cos(angle) * distance
+            py = agent.cy + math.sin(angle) * distance
+            for side in (-2, 0, 2):
+                samples.append((px - math.sin(angle) * side, py + math.cos(angle) * side))
+        targets = self.enemies if self.mode in ("singleplayer", "editor_test") else self.agents.values()
+        for target in targets:
+            if not target.alive or target is agent or target.room_id != agent.room_id:
+                continue
+            if isinstance(target, Agent) and target.slot_id == agent.slot_id:
+                continue
+            hit = next(((x, y) for x, y in samples if target.hit_test_point(x, y, self.assets, self.cam_x, self.cam_y)), None)
+            if hit is None:
+                continue
+            if isinstance(target, Agent):
+                target.take_damage(target.max_hp, hit[0], self, attacker_slot=agent.slot_id, ignore_shield=not target.shield_blocks_point(hit[0], hit[1], self.assets, self.cam_x, self.cam_y))
+            else:
+                target.take_damage(target.hp, hit[0], self, attacker_agent=agent, ignore_shield=not self._enemy_shield_blocks(target, hit[0], hit[1]))
+        if not agent.is_remote and not from_network and self.mode == "multiplayer":
+            self.net_events_out.append({"t": "katana", "slot": agent.slot_id, "room": agent.room_id, "ang": round(angle, 3)})
+
+    def throw_grenade(self, agent, from_network=False):
+        if self.game_mode == "pass_bomb":
+            if agent.slot_id != self.pass_bomb_holder:
+                return False
+            kind, damage, color = "pass_bomb", 20, (255, 75, 70)
+            self.pass_bomb_holder = -1
+        else:
+            if agent.grenades <= 0:
+                return False
+            agent.grenades -= 1
+            kind, damage, color = "grenade", 8, (255, 170, 65)
+        angle = agent.aim_angle
+        self.spawn_projectile(agent.slot_id, f"agent_{agent.slot_id}" if self.mode == "multiplayer" else "player", agent.room_id, agent.cx + math.cos(angle) * 9, agent.cy + math.sin(angle) * 7, math.cos(angle) * 210, math.sin(angle) * 210 - 115, damage, kind, color)
+        self.projectiles[-1].bounces = 1
+        self.projectiles[-1].last_tick = 3
+        if not agent.is_remote and not from_network and self.mode == "multiplayer":
+            self.net_events_out.append({"t": "grenade", "slot": agent.slot_id, "room": agent.room_id, "x": round(agent.cx, 1), "y": round(agent.cy, 1), "ang": round(angle, 3), "kind": kind})
+        return True
+
+    def place_mine(self, agent, from_network=False):
+        if agent.mine_charges <= 0:
+            return False
+        agent.mine_charges -= 1
+        mine = {"owner": agent.slot_id, "room": agent.room_id, "x": agent.cx, "y": agent.y + agent.h - 2, "arm": 0.75, "alive": True, "hidden": True}
+        self.mines.append(mine)
+        if not agent.is_remote and not from_network and self.mode == "multiplayer":
+            self.net_events_out.append({"t": "mine", "slot": agent.slot_id, "room": agent.room_id, "x": round(mine["x"], 1), "y": round(mine["y"], 1)})
+        return True
+
+    def fire_drone(self, agent, angle, damage=2):
+        if not agent.drone_active or not agent.power_active("remote_drone"):
+            return False
+        self.spawn_projectile(agent.slot_id, f"agent_{agent.slot_id}" if self.mode == "multiplayer" else "player", agent.room_id, agent.drone_x, agent.drone_y, math.cos(angle) * 330, math.sin(angle) * 330, max(1, damage), "bullet", (90, 230, 255))
+        return True
+
+    def pick_seeker_target(self, agent, angle):
+        targets = self.enemies if self.mode in ("singleplayer", "editor_test") else self.agents.values()
+        candidates = []
+        for target in targets:
+            if not target.alive or target is agent or target.room_id != agent.room_id:
+                continue
+            if isinstance(target, Agent) and (target.slot_id == agent.slot_id or target.hidden_box_id is not None):
+                continue
+            if getattr(target, "camo_timer", 0.0) > 0:
+                continue
+            dx, dy = target.cx - agent.cx, target.cy - agent.cy
+            distance = math.hypot(dx, dy)
+            diff = (math.atan2(dy, dx) - angle + math.pi) % math.tau - math.pi
+            if distance <= 280.0 and abs(diff) <= math.radians(34.0):
+                candidates.append((distance, getattr(target, "slot_id", getattr(target, "id", None))))
+        return min(candidates, default=(0.0, None))[1]
+
     def fire_railgun(self, agent, mx, my, angle, damage, from_network=False):
         room = self.rooms[agent.room_id]
         room.loud_noise_timer = 0.6
@@ -484,12 +769,14 @@ class CombatWorld:
         if self.mode in ("singleplayer", "editor_test"):
             for e in self.enemies:
                 if e.alive and e.room_id == agent.room_id:
-                    if self._point_line_dist(e.cx, e.cy, mx, my, ex, ey) <= max(e.w, e.h) * 0.65:
+                    if any(e.hit_test_point(mx + math.cos(angle) * d, my + math.sin(angle) * d, self.assets, self.cam_x, self.cam_y)
+                           for d in range(0, int(math.hypot(ex - mx, ey - my)) + 1)):
                         e.take_damage(damage, mx, self, attacker_agent=agent, ignore_shield=True)
         else:
             for other in self.agents.values():
                 if other.slot_id != agent.slot_id and other.alive and other.room_id == agent.room_id:
-                    if self._point_line_dist(other.cx, other.cy, mx, my, ex, ey) <= 11.0:
+                    if any(other.hit_test_point(mx + math.cos(angle) * d, my + math.sin(angle) * d, self.assets, self.cam_x, self.cam_y)
+                           for d in range(0, int(math.hypot(ex - mx, ey - my)) + 1)):
                         bleed = max(2, damage // 2) if other.shield_up else damage
                         other.take_damage(bleed, mx, self, attacker_slot=agent.slot_id, ignore_shield=True)
 
@@ -517,6 +804,123 @@ class CombatWorld:
             return math.hypot(px - x1, py - y1)
         t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
         return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+    def expose_hidden_agent(self, agent):
+        box_id = agent.hidden_box_id
+        for box in self.hide_boxes:
+            if box["id"] == box_id and box.get("occupant") == agent.slot_id:
+                box["occupant"] = None
+                box["alive"] = False
+                break
+        agent.hidden_box_id = None
+
+    def _projectile_contact(self, projectile, target):
+        """Return the first visible pixel touched by the drawn projectile footprint."""
+        if projectile.kind in ("plasma", "tesla", "flame", "fireworks", "net", "grenade", "bomb_arc", "pass_bomb", "jet_bomb") or projectile.team == "enemy":
+            radius = 3 if projectile.kind in ("plasma", "tesla", "flame") else (6 if projectile.kind == "net" else 2)
+            for oy in range(-radius, radius + 1):
+                for ox in range(-radius, radius + 1):
+                    if ox * ox + oy * oy > radius * radius:
+                        continue
+                    x, y = projectile.x + ox, projectile.y + oy
+                    region = target.collision_region_at(x, y, self.assets, self.cam_x, self.cam_y)
+                    if region:
+                        return x, y, region
+            return None
+        speed = math.hypot(projectile.vx, projectile.vy)
+        if speed <= 0.001:
+            speed = 1.0
+        ux, uy = projectile.vx / speed, projectile.vy / speed
+        length = 6 if projectile.kind in ("rocket", "missile", "seeker") else 5
+        for back in range(length + 1):
+            cx, cy = projectile.x - ux * back, projectile.y - uy * back
+            for side in (-1, 0, 1):
+                x, y = cx - uy * side, cy + ux * side
+                region = target.collision_region_at(x, y, self.assets, self.cam_x, self.cam_y)
+                if region:
+                    return x, y, region
+        return None
+
+    def _apply_projectile_hit(self, projectile, target, shooter):
+        contact = self._projectile_contact(projectile, target)
+        if not contact:
+            return False
+        x, y, region = contact
+        if projectile.kind == "net":
+            if isinstance(target, Agent):
+                target.trapped_timer = max(target.trapped_timer, 3.0)
+                self.vfx.add_text(target.cx, target.y - 10, "TRAPPED!", (120, 255, 190))
+            return True
+        if projectile.kind == "pass_bomb":
+            if isinstance(target, Agent) and target.slot_id != projectile.owner_id:
+                self.pass_bomb_holder = target.slot_id
+                self.pass_bomb_timer = max(3.0, projectile.fuse)
+                self.add_killfeed(f"{target.name} CAUGHT THE BOMB")
+                if self.mode == "multiplayer":
+                    self.net_events_out.append({"t": "bomb_pass", "slot": target.slot_id, "timer": round(self.pass_bomb_timer, 1)})
+            return True
+        if projectile.kind == "fireworks":
+            self._firework_burst(x, y, projectile.color)
+        if isinstance(target, Agent):
+            if target.is_remote:
+                self.vfx.emit_blood_or_hit(x, y, target.color)
+                self.audio.play("hit", 0.65)
+                if shooter and not shooter.is_remote:
+                    shooter.score += projectile.damage * 10
+                return True
+            multiplier = {"head": 4.0, "torso": 1.0, "limb": 0.7, "shield": 1.0}.get(region, 1.0)
+            if projectile.kind == "fireworks":
+                multiplier = 1.0
+            damage = max(1, int(projectile.damage * multiplier))
+            dealt = target.take_damage(damage, x, self, attacker_slot=projectile.owner_id, shield_contact=(region == "shield"))
+            if dealt and projectile.kind == "flame":
+                target.burn_timer = 1.8
+                target.burn_attacker = projectile.owner_id
+            if dealt and shooter and shooter.power_active("vampire"):
+                shooter.leech_hits += 1
+                if shooter.leech_hits >= 2:
+                    shooter.leech_hits = 0
+                    shooter.heal_half_hearts(1, self.vfx, self.audio)
+        else:
+            multiplier = {"head": 4.0, "torso": 1.0, "limb": 0.7, "shield": 1.0}.get(region, 1.0)
+            if projectile.kind == "fireworks":
+                multiplier = 1.0
+            damage = max(1, int(projectile.damage * multiplier))
+            target.take_damage(damage, x, self, attacker_agent=shooter, shield_contact=(region == "shield"))
+            if projectile.kind == "flame":
+                target.burn_timer = 2.0
+            elif projectile.kind == "tesla":
+                if isinstance(target, Enemy):
+                    self._chain_tesla_enemies(target.room_id, target, projectile.damage, shooter)
+                else:
+                    self._chain_tesla_agents(target.room_id, target, projectile.damage, projectile.owner_id)
+        return True
+
+    def _damage_drones_at(self, room_id, x, y, owner_slot, damage, radius=10.0):
+        hit = False
+        for owner in self.agents.values():
+            if not owner.drone_active or owner.slot_id == owner_slot or owner.room_id != room_id:
+                continue
+            if math.hypot(owner.drone_x - x, owner.drone_y - y) > radius:
+                continue
+            owner.drone_hp = max(0, owner.drone_hp - max(1, int(damage)))
+            hit = True
+            if owner.drone_hp <= 0:
+                owner.drone_active = False
+                owner.power_timers["remote_drone"] = 0.0
+                self.vfx.add_text(owner.drone_x, owner.drone_y - 9, "DRONE DOWN", (255, 105, 110))
+                self.add_killfeed(f"{owner.name}'S DRONE SHOT DOWN")
+            else:
+                self.vfx.add_text(owner.drone_x, owner.drone_y - 8, f"DRONE {owner.drone_hp} HP", (110, 225, 255))
+        return hit
+
+    def _firework_burst(self, x, y, primary_color):
+        colors = [tuple(primary_color), (255, 92, 105), (255, 222, 76), (92, 245, 180), (98, 185, 255), (210, 110, 255)]
+        for index in range(6):
+            ang = math.tau * index / 6
+            col = colors[index % len(colors)]
+            self.vfx.particles.append(PixelParticle(x, y, math.cos(ang) * random.uniform(36, 82), math.sin(ang) * random.uniform(36, 82), 0.42, 2.2, [col], drag=0.8))
+        self.vfx.shockwaves.append(Shockwave(x, y, max_radius=13.0, speed=155.0, color=tuple(primary_color)))
 
     def trigger_emp(self, agent, from_network=False):
         room = self.rooms[agent.room_id]
@@ -568,19 +972,56 @@ class CombatWorld:
             )
 
     def dash_damage_check(self, agent):
-        r = agent.rect.inflate(6, 4)
         if self.mode in ("singleplayer", "editor_test"):
             for e in self.enemies:
-                if e.alive and e.room_id == agent.room_id and e.hit_flash <= 0 and r.colliderect(e.rect):
+                if e.alive and e.room_id == agent.room_id and e.hit_flash <= 0 and agent.hit_overlaps(e, self.assets, self.cam_x, self.cam_y):
                     e.take_damage(4, agent.cx, self, attacker_agent=agent, ignore_shield=True)
         else:
             for other in self.agents.values():
                 if other.slot_id != agent.slot_id and other.alive and other.room_id == agent.room_id:
-                    if other.invuln_timer <= 0 and r.colliderect(other.rect):
+                    if other.invuln_timer <= 0 and agent.hit_overlaps(other, self.assets, self.cam_x, self.cam_y):
                         other.take_damage(4, agent.cx, self, attacker_slot=agent.slot_id)
 
     def try_use_door_or_terminal(self, agent):
         room = self.rooms[agent.room_id]
+
+        if self.game_mode == "drones":
+            for owner in self.agents.values():
+                if not owner.drone_active or owner.slot_id == agent.slot_id or owner.room_id != agent.room_id:
+                    continue
+                if math.hypot(owner.drone_x - agent.cx, owner.drone_y - agent.cy) <= 24.0:
+                    owner.drone_controller_slot = agent.slot_id
+                    owner.drone_hijack_timer = 6.0
+                    self.vfx.add_text(owner.drone_x, owner.drone_y - 10, "DRONE HIJACKED", (120, 235, 255))
+                    self.net_events_out.append({"t": "drone_hijack", "slot": agent.slot_id, "owner": owner.slot_id, "timer": 6.0})
+                    return True
+
+        if self.game_mode == "dismantle_bombs":
+            bomb_room, bx, by = self.mode_bomb_site
+            near_site = agent.room_id == bomb_room and math.hypot(agent.cx - bx, agent.cy - by) <= 25.0
+            if near_site and agent.slot_id % 2 == 0 and not self.mode_bomb["planted"]:
+                self.mode_bomb.update({"planted": True, "timer": 30.0, "team": 0, "progress": 0.0, "defuser": None})
+                self.add_killfeed(f"{agent.name} PLANTED THE BOMB!")
+                if not agent.is_remote:
+                    self.net_events_out.append({"t": "objective_action", "action": "plant", "slot": agent.slot_id})
+                return True
+            if near_site and self.mode_bomb["planted"] and agent.slot_id % 2 == 1:
+                self.mode_bomb["defuser"] = agent.slot_id
+                self.vfx.add_text(bx, by - 10, "DEFUSING...", (100, 240, 180))
+                return True
+
+        for box in self.hide_boxes:
+            if not box["alive"] or box["room"] != agent.room_id or math.hypot(agent.cx - (box["x"] + 8), agent.cy - (box["y"] + 8)) > 20.0:
+                continue
+            if box["occupant"] == agent.slot_id:
+                box["occupant"] = None
+                agent.hidden_box_id = None
+                self.vfx.add_text(agent.cx, agent.y - 10, "OUT OF COVER", (255, 230, 135))
+            elif box["occupant"] is None:
+                box["occupant"] = agent.slot_id
+                agent.hidden_box_id = box["id"]
+                self.vfx.add_text(agent.cx, agent.y - 10, "HIDDEN", (130, 235, 255))
+            return True
 
         for term in room.terminals:
             if not term.get("hacked") and math.hypot((term["x"] + 7) - agent.cx, (term["y"] + 10) - agent.cy) <= 22.0:
@@ -696,9 +1137,34 @@ class CombatWorld:
             "bob": random.uniform(0, 6.2),
         })
 
-    def _explode_at(self, room_id, x, y, radius, max_dmg, owner_slot):
+    def _blast_contact(self, target, x, y, radius):
+        """Find the nearest opaque sprite pixel inside an explosion disk."""
+        best = None
+        local_x, local_y = x - self.cam_x, y - self.cam_y
+        for mask, rect in target.hit_parts(self.assets, self.cam_x, self.cam_y):
+            left = max(rect.left, int(local_x - radius) - 1)
+            right = min(rect.right - 1, int(local_x + radius) + 1)
+            top = max(rect.top, int(local_y - radius) - 1)
+            bottom = min(rect.bottom - 1, int(local_y + radius) + 1)
+            for sy in range(top, bottom + 1, 2):
+                for sx in range(left, right + 1, 2):
+                    dx, dy = sx - local_x, sy - local_y
+                    dist_sq = dx * dx + dy * dy
+                    if dist_sq > radius * radius:
+                        continue
+                    mx, my = sx - rect.x, sy - rect.y
+                    if mask.get_at((mx, my)) and (best is None or dist_sq < best[0]):
+                        best = (dist_sq, sx + self.cam_x, sy + self.cam_y)
+        if best is None:
+            return None
+        hx, hy = best[1], best[2]
+        region = target.collision_region_at(hx, hy, self.assets, self.cam_x, self.cam_y)
+        return hx, hy, region
+
+    def _explode_at(self, room_id, x, y, radius, max_dmg, owner_slot, explosion_kind=""):
         room = self.rooms[room_id]
         room.loud_noise_timer = 0.9
+        self._damage_drones_at(room_id, x, y, owner_slot, max_dmg, radius)
         if self.local_agent and self.local_agent.room_id == room_id:
             self.vfx.emit_explosion(x, y, radius=radius)
             self.audio.play("explosion")
@@ -708,24 +1174,37 @@ class CombatWorld:
             for e in self.enemies:
                 if e.alive and e.room_id == room_id:
                     d = math.hypot(e.cx - x, e.cy - y)
-                    if d <= radius + max(e.w, e.h) * 0.4:
+                    contact = self._blast_contact(e, x, y, radius)
+                    if contact:
                         falloff = max(0.35, 1.0 - d / (radius * 1.25))
-                        e.take_damage(max(1, int(max_dmg * falloff)), x, self, attacker_agent=attacker_agent)
+                        e.take_damage(max(1, int(max_dmg * falloff)), x, self, attacker_agent=attacker_agent, shield_contact=(contact[2] == "shield"))
             la = self.local_agent
-            if la and la.alive and la.room_id == room_id and owner_slot != la.slot_id:
+            if la and la.alive and la.room_id == room_id and owner_slot != la.slot_id and la.hidden_box_id is None:
                 d = math.hypot(la.cx - x, la.cy - y)
-                if d <= radius * 0.75:
-                    la.take_damage(max(1, int(max_dmg * max(0.35, 1.0 - d / radius))), x, self, attacker_slot=owner_slot)
+                contact = self._blast_contact(la, x, y, radius)
+                if contact:
+                    if explosion_kind == "jet_bomb" and la.umbrella_kind == "steel" and la.umbrella_durability > 0:
+                        la.umbrella_durability = 0.0
+                        la.umbrella_kind = ""
+                        self.vfx.add_text(la.cx, la.y - 10, "BOMB BLOCKED", (200, 240, 255))
+                    else:
+                        la.take_damage(max(1, int(max_dmg * max(0.35, 1.0 - d / radius))), x, self, attacker_slot=owner_slot, shield_contact=(contact[2] == "shield"))
         else:
             for ag in self.agents.values():
-                if ag.alive and ag.room_id == room_id:
+                if ag.alive and ag.room_id == room_id and ag.hidden_box_id is None:
                     d = math.hypot(ag.cx - x, ag.cy - y)
-                    if d <= radius:
+                    contact = self._blast_contact(ag, x, y, radius)
+                    if contact:
                         if ag.slot_id == owner_slot and d > radius * 0.45:
+                            continue
+                        if explosion_kind == "jet_bomb" and ag.umbrella_kind == "steel" and ag.umbrella_durability > 0:
+                            ag.umbrella_durability = 0.0
+                            ag.umbrella_kind = ""
+                            self.vfx.add_text(ag.cx, ag.y - 10, "BOMB BLOCKED", (200, 240, 255))
                             continue
                         scale = 0.35 if ag.slot_id == owner_slot else 1.0
                         falloff = max(0.35, 1.0 - d / (radius * 1.15))
-                        ag.take_damage(max(1, int(max_dmg * falloff * scale)), x, self, attacker_slot=owner_slot)
+                        ag.take_damage(max(1, int(max_dmg * falloff * scale)), x, self, attacker_slot=owner_slot, shield_contact=(contact[2] == "shield"))
 
         for b in room.barrels:
             if b["alive"] and math.hypot((b["x"] + 6) - x, (b["y"] + 8) - y) <= radius * 0.9:
@@ -739,7 +1218,7 @@ class CombatWorld:
             "crawl_pressed": False, "crawl_held": False, "crawl_released": False,
             "jump_pressed": False, "jump_released": False, "jetpack": False,
             "door_pressed": False, "shield_pressed": False, "use_power": False,
-            "cycle_power": False, "next_gun": False, "shoot": False,
+            "cycle_power": False, "next_gun": False, "dash_pressed": False, "shoot": False,
             "mouse_aim_active": True,
             "aim_angle": 0.0 if bot.facing > 0 else math.pi,
             "bot_fire_angle": None,
@@ -851,6 +1330,12 @@ class CombatWorld:
         return inp
 
     def update(self, dt, local_input):
+        self._render_previous = {
+            "agents": {id(a): (a.x, a.y) for a in self.agents.values()},
+            "enemies": {id(e): (e.x, e.y) for e in self.enemies},
+            "projectiles": {id(p): (p.x, p.y) for p in self.projectiles},
+            "camera": (self.cam_x, self.cam_y),
+        }
         self.clock_time += dt
         if self.room_wipe_timer > 0:
             self.room_wipe_timer = max(0.0, self.room_wipe_timer - dt)
@@ -949,6 +1434,32 @@ class CombatWorld:
                     if pk["alive"] and ag_rect.colliderect(pygame.Rect(int(pk["x"]), int(pk["y"]), 14, 12)):
                         self._collect_pickup(ag, pk)
 
+            ag.portal_cooldown = max(0.0, ag.portal_cooldown - dt)
+            if ag.alive and not ag.is_remote:
+                self._teleport_agent(ag)
+            if ag.drone_hijack_timer > 0:
+                ag.drone_hijack_timer = max(0.0, ag.drone_hijack_timer - dt)
+                if ag.drone_hijack_timer <= 0:
+                    ag.drone_controller_slot = ag.slot_id
+            if ag.drone_active and not ag.power_active("remote_drone"):
+                ag.drone_active = False
+            controller = self.agents.get(ag.drone_controller_slot, ag)
+            if ag.drone_active and ag.power_active("remote_drone") and not controller.is_remote:
+                drone_input = local_input if controller.slot_id == self.local_slot else self._build_bot_input(controller, dt)
+                speed = 115.0
+                ag.drone_x = max(8.0, min(room.pixel_w - 8.0, ag.drone_x + ((1 if drone_input.get("right") else 0) - (1 if drone_input.get("left") else 0)) * speed * dt))
+                ag.drone_y = max(8.0, min(room.pixel_h - 8.0, ag.drone_y + ((1 if drone_input.get("down") else 0) - (1 if drone_input.get("up") else 0)) * speed * dt))
+                if controller.slot_id == self.local_slot and controller.slot_id != ag.slot_id and drone_input.get("shoot"):
+                    if ag.drone_fire_cooldown <= 0:
+                        ang = float(drone_input.get("aim_angle", controller.aim_angle))
+                        projectile = self.spawn_projectile(ag.slot_id, f"agent_{ag.slot_id}", ag.room_id, ag.drone_x, ag.drone_y, math.cos(ang) * 330, math.sin(ang) * 330, 2, "bullet", (90, 230, 255))
+                        ag.drone_fire_cooldown = 0.26
+                        if self.mode == "multiplayer":
+                            self.net_events_out.append({"t": "shot", "slot": ag.slot_id, "room": ag.room_id, "x": round(projectile.x, 1), "y": round(projectile.y, 1), "vx": round(projectile.vx, 1), "vy": round(projectile.vy, 1), "dmg": projectile.damage, "kind": projectile.kind, "col": list(projectile.color), "b": 0})
+            ag.drone_fire_cooldown = max(0.0, ag.drone_fire_cooldown - dt)
+
+        self._update_side_items(dt)
+        self._update_mode_objectives(dt, local_input)
         chrono_rooms = {ag.room_id for ag in self.agents.values() if ag.alive and ag.power_active("chrono_slow")}
 
         if self.mode in ("singleplayer", "editor_test"):
@@ -969,16 +1480,32 @@ class CombatWorld:
 
             res = p.update(pdt, room, targets, self.vfx)
             if res == "explode":
-                self._explode_at(p.room_id, p.x, p.y, 40.0 if p.kind == "rocket" else 26.0, p.damage, p.owner_id)
+                if p.kind == "fireworks":
+                    self._firework_burst(p.x, p.y, p.color)
+                else:
+                    radius = 40.0 if p.kind in ("rocket", "seeker", "missile") else (34.0 if p.kind == "jet_bomb" else 26.0)
+                    self._explode_at(p.room_id, p.x, p.y, radius, p.damage, p.owner_id, explosion_kind=p.kind)
+                    if p.kind == "pass_bomb":
+                        alive = [a for a in self.agents.values() if a.alive]
+                        self.pass_bomb_holder = random.choice(alive).slot_id if alive else -1
+                        self.pass_bomb_timer = 12.0
                 continue
             if not res or not p.alive:
                 continue
 
+            if p.kind == "grenade":
+                fuse_tick = max(0, int(math.ceil(p.life)))
+                if fuse_tick < p.last_tick and fuse_tick > 0:
+                    self.audio.play("countdown_tick", 0.32)
+                p.last_tick = fuse_tick
+
+            self._teleport_projectile(p)
+
             hit_barrel = False
             for b in room.barrels:
-                if b["alive"] and pygame.Rect(int(b["x"]), int(b["y"]), 13, 16).collidepoint(int(p.x), int(p.y)):
+                if b["alive"] and pygame.Rect(int(b["x"]), int(b["y"]), 13, 16).inflate(2, 2).collidepoint(int(p.x), int(p.y)):
                     b["hp"] -= p.damage
-                    if b["hp"] <= 0 or p.kind in ("rocket", "plasma", "flame"):
+                    if b["hp"] <= 0 or p.kind in ("rocket", "seeker", "missile", "plasma", "flame", "grenade", "bomb_arc", "fireworks"):
                         b["alive"] = False
                         self._explode_at(p.room_id, b["x"] + 6, b["y"] + 8, 42.0, 8, p.owner_id)
                     hit_barrel = True
@@ -987,56 +1514,70 @@ class CombatWorld:
                 p.alive = False
                 continue
 
+            hit_box = False
+            for box in self.hide_boxes:
+                if not box["alive"] or box["room"] != p.room_id:
+                    continue
+                box_rect = pygame.Rect(int(box["x"]), int(box["y"]), 16, 20)
+                if not box_rect.collidepoint(int(p.x), int(p.y)):
+                    continue
+                if p.kind in ("rocket", "seeker", "missile", "plasma", "grenade", "bomb_arc", "fireworks", "pass_bomb", "jet_bomb"):
+                    box["hp"] -= max(1, min(3, p.damage // 3))
+                    if box["hp"] <= 0:
+                        occupant = self.agents.get(box.get("occupant"))
+                        box["alive"] = False
+                        if occupant:
+                            occupant.take_damage(occupant.max_hp, p.x, self, attacker_slot=p.owner_id, ignore_shield=True)
+                        self.add_killfeed("HIDEOUT DESTROYED")
+                hit_box = True
+                break
+            if hit_box:
+                p.alive = False
+                continue
+
+            explosive_kinds = ("rocket", "seeker", "missile", "plasma", "grenade", "bomb_arc", "jet_bomb", "fireworks", "pass_bomb")
+            if p.kind in explosive_kinds:
+                for drone_owner in self.agents.values():
+                    if drone_owner.drone_active and drone_owner.slot_id != p.owner_id and drone_owner.room_id == p.room_id and math.hypot(drone_owner.drone_x - p.x, drone_owner.drone_y - p.y) <= 10.0:
+                        self._explode_at(p.room_id, p.x, p.y, 38.0 if p.kind in ("rocket", "seeker", "missile") else 25.0, p.damage, p.owner_id, explosion_kind=p.kind)
+                        p.alive = False
+                        break
+            elif self._damage_drones_at(p.room_id, p.x, p.y, p.owner_id, p.damage, radius=7.0):
+                p.alive = False
+            if not p.alive:
+                continue
+
             if self.mode in ("singleplayer", "editor_test"):
                 if p.team == "player":
                     shooter = self.get_agent(p.owner_id)
                     for e in self.enemies:
-                        if e.alive and e.room_id == p.room_id and e.id not in p.hit_ids and e.rect.inflate(2, 2).collidepoint(int(p.x), int(p.y)):
+                        if not e.alive or e.room_id != p.room_id or e.id in p.hit_ids:
+                            continue
+                        if self._projectile_contact(p, e):
                             p.hit_ids.add(e.id)
-                            if p.kind in ("rocket", "plasma", "missile"):
-                                self._explode_at(p.room_id, p.x, p.y, 38.0 if p.kind == "rocket" else 25.0, p.damage, p.owner_id)
+                            if p.kind in ("rocket", "seeker", "plasma", "missile", "bomb_arc", "grenade"):
+                                self._explode_at(p.room_id, p.x, p.y, 38.0 if p.kind in ("rocket", "seeker", "missile") else 25.0, p.damage, p.owner_id, explosion_kind=p.kind)
                             else:
-                                e.take_damage(p.damage, p.x - p.vx * 0.05, self, attacker_agent=shooter)
-                                if p.kind == "flame":
-                                    e.burn_timer = 2.0
-                                elif p.kind == "tesla":
-                                    self._chain_tesla_enemies(p.room_id, e, p.damage, shooter)
+                                self._apply_projectile_hit(p, e, shooter)
                             if not p.pierce and p.kind != "flame":
                                 p.alive = False
                                 break
-                elif la and la.alive and la.room_id == p.room_id and la.rect.collidepoint(int(p.x), int(p.y)):
-                    if p.kind in ("rocket", "plasma"):
-                        self._explode_at(p.room_id, p.x, p.y, 32.0, p.damage, -1)
+                elif la and la.alive and la.room_id == p.room_id and self._projectile_contact(p, la):
+                    if p.kind in ("rocket", "seeker", "plasma", "missile", "bomb_arc", "grenade", "jet_bomb"):
+                        self._explode_at(p.room_id, p.x, p.y, 32.0, p.damage, p.owner_id, explosion_kind=p.kind)
                     else:
-                        la.take_damage(p.damage, p.x - p.vx * 0.05, self)
+                        self._apply_projectile_hit(p, la, None)
                     p.alive = False
             else:
                 shooter = self.get_agent(p.owner_id)
                 for ag in self.agents.values():
                     if ag.slot_id == p.owner_id or not ag.alive or ag.room_id != p.room_id:
                         continue
-                    if ag.rect.inflate(2, 2).collidepoint(int(p.x), int(p.y)):
-                        if p.kind in ("rocket", "plasma", "missile"):
-                            self._explode_at(p.room_id, p.x, p.y, 38.0 if p.kind == "rocket" else 25.0, p.damage, p.owner_id)
+                    if self._projectile_contact(p, ag):
+                        if p.kind in ("rocket", "seeker", "plasma", "missile", "bomb_arc", "grenade", "jet_bomb"):
+                            self._explode_at(p.room_id, p.x, p.y, 38.0 if p.kind in ("rocket", "seeker", "missile") else 25.0, p.damage, p.owner_id, explosion_kind=p.kind)
                         else:
-                            if ag.is_remote:
-                                # Visual hit spark + score credit; remote player's own client resolves authoritative HP!
-                                self.vfx.emit_blood_or_hit(p.x, p.y, ag.color)
-                                self.audio.play("hit", 0.65)
-                                if shooter and not shooter.is_remote:
-                                    shooter.score += p.damage * 10
-                            else:
-                                dealt = ag.take_damage(p.damage, p.x - p.vx * 0.05, self, attacker_slot=p.owner_id)
-                                if dealt and p.kind == "flame":
-                                    ag.burn_timer = 1.8
-                                    ag.burn_attacker = p.owner_id
-                                if dealt and shooter and shooter.power_active("vampire"):
-                                    shooter.leech_hits += 1
-                                    if shooter.leech_hits >= 2:
-                                        shooter.leech_hits = 0
-                                        shooter.heal_half_hearts(1, self.vfx, self.audio)
-                            if p.kind == "tesla":
-                                self._chain_tesla_agents(p.room_id, ag, p.damage, p.owner_id)
+                            self._apply_projectile_hit(p, ag, shooter)
                         if p.kind != "flame":
                             p.alive = False
                             break
@@ -1141,16 +1682,215 @@ class CombatWorld:
             self.vfx.add_text(agent.cx, agent.y - 10, f"+{WEAPONS[wid]['short']}", WEAPONS[wid]["color"])
         elif kind == "power":
             pid = sub if sub in POWER_BY_ID else random.choice(POWERS)["id"]
-            agent.give_power(pid)
+            if pid == "invisibility":
+                agent.power_timers[pid] = POWER_BY_ID[pid]["duration"]
+                agent.power_cooldowns[pid] = POWER_BY_ID[pid]["cooldown"]
+            else:
+                agent.give_power(pid)
             self.audio.play("powerup")
             spec = POWER_BY_ID[pid]
             self.vfx.add_text(agent.cx, agent.y - 10, f"+{spec['short']}", spec["color"])
+        elif kind == "grenade":
+            agent.grenades = min(5, agent.grenades + 1)
+            self.vfx.add_text(agent.cx, agent.y - 10, "+GRENADE", (255, 180, 80))
+            self.audio.play("powerup")
+        elif kind in ("umbrella", "steel_umbrella"):
+            if not agent.shield_up:
+                agent.umbrella_kind = "steel" if kind == "steel_umbrella" else "color"
+                agent.umbrella_durability = 28.0 if kind == "steel_umbrella" else 18.0
+                agent._umbrella_cache.clear()
+                self.vfx.add_text(agent.cx, agent.y - 10, "STEEL UMBRELLA" if kind == "steel_umbrella" else "UMBRELLA", (155, 235, 255))
+            else:
+                return
 
         agent.score += 25
         pk["alive"] = False
         pk["timer"] = 9.0
 
-    def draw(self, surf):
+    def drop_cosmetics(self, agent):
+        for kind, cosmetic_id in getattr(agent, "cosmetics", {}).items():
+            if cosmetic_id:
+                self.cosmetic_drops.append({"id": cosmetic_id, "kind": kind, "x": agent.cx, "y": agent.y + 4, "vx": random.uniform(-70, 70), "vy": -random.uniform(80, 145), "room": agent.room_id, "life": 4.0, "color": self.assets.cosmetic_color(cosmetic_id)})
+
+    def _spawn_dynamic_pickup(self, kind):
+        candidates = []
+        for room in self.rooms.values():
+            for sx, sy in room.spawns:
+                candidates.extend(((room, (sx, sy)), (room, (sx + 64, sy)), (room, (sx + 128, sy))))
+            candidates.extend((room, (x, room.pixel_h - TILE_SIZE - 22)) for x in (room.pixel_w * 0.35, room.pixel_w * 0.65))
+        if not candidates:
+            return
+        room, (sx, sy) = random.choice(candidates)
+        if any(pk["alive"] and pk.get("dynamic") and pk["kind"] == kind for r in self.rooms.values() for pk in r.pickups):
+            return
+        room.pickups.append({"kind": kind, "sub": "", "x": max(18, min(room.pixel_w - 30, int(sx))), "y": max(18, min(room.pixel_h - 32, int(sy - 6))), "respawn": False, "alive": True, "timer": 0.0, "bob": random.uniform(0, 6.2), "dynamic": True})
+
+    def _update_side_items(self, dt):
+        if self.clock_time >= self.next_medkit_spawn:
+            self._spawn_dynamic_pickup("medkit")
+            self.next_medkit_spawn = self.clock_time + random.uniform(14.0, 22.0)
+        if self.clock_time >= self.next_grenade_spawn:
+            self._spawn_dynamic_pickup("grenade")
+            self.next_grenade_spawn = self.clock_time + random.uniform(28.0, 42.0)
+        if self.game_mode == "jet_bombing" and self.clock_time >= self.next_steel_umbrella_spawn:
+            self._spawn_dynamic_pickup("steel_umbrella")
+            self.next_steel_umbrella_spawn = self.clock_time + random.uniform(60.0, 90.0)
+
+        for mine in self.mines:
+            if not mine["alive"]:
+                continue
+            mine["arm"] = max(0.0, mine["arm"] - dt)
+            if mine["arm"] > 0:
+                continue
+            targets = list(self.agents.values()) + self.enemies
+            for target in targets:
+                if not target.alive or target.room_id != mine["room"]:
+                    continue
+                if isinstance(target, Agent) and target.slot_id == mine["owner"]:
+                    continue
+                if math.hypot(target.cx - mine["x"], target.cy - mine["y"]) <= 22.0:
+                    mine["alive"] = False
+                    self._explode_at(mine["room"], mine["x"], mine["y"], 38.0, 9, mine["owner"])
+                    break
+
+        for barrel in (b for room in self.rooms.values() for b in room.barrels if b["alive"]):
+            barrel["vx"] = max(-120.0, min(120.0, barrel.get("vx", 0.0) * (1 - dt * 1.5)))
+            barrel["x"] += barrel["vx"] * dt
+            barrel["y"] += barrel.get("vy", 0.0) * dt
+            barrel["vy"] = min(360.0, barrel.get("vy", 0.0) + 540.0 * dt)
+            room = next((r for r in self.rooms.values() if barrel in r.barrels), None)
+            if room:
+                barrel["x"] = max(2.0, min(room.pixel_w - 15.0, barrel["x"]))
+                if barrel["y"] + 16 >= room.pixel_h - TILE_SIZE:
+                    barrel["y"] = room.pixel_h - TILE_SIZE - 16
+                    barrel["vy"] = 0.0
+
+        for drop in self.cosmetic_drops:
+            drop["life"] -= dt
+            drop["vy"] = min(300.0, drop["vy"] + 420.0 * dt)
+            drop["x"] += drop["vx"] * dt
+            drop["y"] += drop["vy"] * dt
+            room = self.rooms.get(drop["room"])
+            if room and drop["y"] > room.pixel_h - TILE_SIZE - 6:
+                drop["y"] = room.pixel_h - TILE_SIZE - 6
+                drop["vy"] *= -0.3
+                drop["vx"] *= 0.72
+        self.cosmetic_drops = [d for d in self.cosmetic_drops if d["life"] > 0]
+
+    def _update_mode_objectives(self, dt, local_input):
+        if self.game_mode == "hack":
+            rid, nx, ny = self.hack_node
+            present = {0: False, 1: False}
+            for ag in self.agents.values():
+                if ag.alive and ag.room_id == rid and math.hypot(ag.cx - nx, ag.cy - ny) <= self.hack_radius:
+                    present[ag.slot_id % 2] = True
+            if present[0] != present[1]:
+                team = 0 if present[0] else 1
+                self.hack_progress[team] = min(100.0, self.hack_progress[team] + dt * 6.0)
+                self.hack_progress[1 - team] = max(0.0, self.hack_progress[1 - team] - dt * 2.0)
+                if self.hack_progress[team] >= 100:
+                    winner = next((a for a in self.agents.values() if a.slot_id % 2 == team), None)
+                    self.winner_name = winner.name if winner else f"TEAM {team + 1}"
+                    self.match_over = True
+                    self.post_match_timer = 5.5
+                    self.victory = bool(winner and winner.slot_id == self.local_slot)
+            elif not present[0] and not present[1]:
+                self.hack_progress[0] = max(0.0, self.hack_progress[0] - dt)
+                self.hack_progress[1] = max(0.0, self.hack_progress[1] - dt)
+            return
+
+        if self.game_mode == "dismantle_bombs":
+            if self.mode_bomb["planted"]:
+                self.mode_bomb["timer"] = max(0.0, self.mode_bomb["timer"] - dt)
+                rid, bx, by = self.mode_bomb_site
+                defuser = next((a for a in self.agents.values() if a.alive and a.slot_id % 2 == 1 and a.room_id == rid and math.hypot(a.cx - bx, a.cy - by) <= 28.0), None)
+                if defuser:
+                    self.mode_bomb["defuser"] = defuser.slot_id
+                    self.mode_bomb["progress"] = min(2.0, self.mode_bomb["progress"] + dt)
+                    if self.mode_bomb["progress"] >= 2.0:
+                        self.mode_bomb["planted"] = False
+                        self.winner_name = f"{defuser.name} DEFUSED"
+                        self.match_over = True
+                        self.victory = defuser.slot_id == self.local_slot
+                        self.post_match_timer = 5.5
+                        self.add_killfeed("BOMB DEFUSED!")
+                        if not defuser.is_remote:
+                            self.net_events_out.append({"t": "objective_action", "action": "defuse", "slot": defuser.slot_id})
+                        return
+                else:
+                    self.mode_bomb["progress"] = 0.0
+                    self.mode_bomb["defuser"] = None
+                if self.mode_bomb["timer"] <= 0:
+                    self.winner_name = next((a.name for a in self.agents.values() if a.slot_id % 2 == self.mode_bomb["team"]), "ATTACKERS")
+                    self.match_over = True
+                    self.victory = any(a.slot_id == self.local_slot and a.slot_id % 2 == self.mode_bomb["team"] for a in self.agents.values())
+                    self.post_match_timer = 5.5
+            return
+
+        if self.game_mode == "pass_bomb":
+            if self.pass_bomb_holder >= 0:
+                holder = self.agents.get(self.pass_bomb_holder)
+                if holder and holder.alive:
+                    self.pass_bomb_timer -= dt
+                    if self.pass_bomb_timer <= 0:
+                        self._explode_at(holder.room_id, holder.cx, holder.cy, 48.0, 20, -1)
+                        holder.take_damage(holder.max_hp, holder.cx, self, ignore_shield=True)
+                        alive = [a for a in self.agents.values() if a.alive and a.slot_id != holder.slot_id]
+                        self.pass_bomb_holder = random.choice(alive).slot_id if alive else holder.slot_id
+                        self.pass_bomb_timer = 12.0
+                else:
+                    alive = [a for a in self.agents.values() if a.alive]
+                    self.pass_bomb_holder = random.choice(alive).slot_id if alive else -1
+                    self.pass_bomb_timer = 12.0
+            return
+
+        if self.game_mode == "jet_bombing":
+            if self.jet_warning:
+                self.jet_warning["timer"] -= dt
+                if self.jet_warning["timer"] <= 0:
+                    room = self.rooms[self.jet_warning["room"]]
+                    self.spawn_projectile(-2, "hazard", room.id, self.jet_warning["x"], 20.0, 0.0, 250.0, 12, "jet_bomb", (255, 80, 65))
+                    self.jet_warning = None
+                    self.next_jet_bomb = self.clock_time + 18.0
+            elif self.clock_time >= self.next_jet_bomb:
+                room_id = self.local_agent.room_id if self.local_agent else min(self.rooms)
+                room = self.rooms[room_id]
+                phase = int(self.clock_time // 18)
+                x = 24 + ((phase * 107 + room_id * 53) % max(1, room.pixel_w - 48))
+                self.jet_warning = {"room": room_id, "x": float(x), "timer": 2.2}
+
+    def draw(self, surf, render_alpha=1.0):
+        """Interpolate presentation between fixed updates without altering simulation state."""
+        alpha = max(0.0, min(1.0, float(render_alpha)))
+        old_camera = (self.cam_x, self.cam_y)
+        old_positions = []
+
+        def interpolate(objects, previous):
+            for obj in objects:
+                pos = previous.get(id(obj))
+                if pos is None:
+                    continue
+                old_positions.append((obj, obj.x, obj.y))
+                px, py = pos
+                if abs(obj.x - px) > 64.0 or abs(obj.y - py) > 64.0:
+                    continue
+                obj.x = px + (obj.x - px) * alpha
+                obj.y = py + (obj.y - py) * alpha
+
+        interpolate(self.agents.values(), self._render_previous["agents"])
+        interpolate(self.enemies, self._render_previous["enemies"])
+        interpolate(self.projectiles, self._render_previous["projectiles"])
+        prev_cam_x, prev_cam_y = self._render_previous["camera"]
+        self.cam_x = prev_cam_x + (self.cam_x - prev_cam_x) * alpha
+        self.cam_y = prev_cam_y + (self.cam_y - prev_cam_y) * alpha
+        try:
+            self._draw_current(surf)
+        finally:
+            self.cam_x, self.cam_y = old_camera
+            for obj, x, y in old_positions:
+                obj.x, obj.y = x, y
+
+    def _draw_current(self, surf):
         la = self.local_agent
         if not la:
             return
@@ -1199,6 +1939,8 @@ class CombatWorld:
             spr = self.assets.pickups.get(pk["kind"], self.assets.pickups["weapon"])
             surf.blit(spr, (px, py))
 
+        self._draw_special_objects(surf, room, la, cx, cy)
+
         # 7. Back VFX (particles, ghosts, shell casings drawn BEHIND fighters so fighters stay 100% readable!)
         self.vfx.draw_back(surf, cx, cy)
 
@@ -1239,6 +1981,83 @@ class CombatWorld:
 
         # 13. Crisp HUD
         self.draw_hud(surf, la, room)
+
+    def _draw_special_objects(self, surf, room, la, cx, cy):
+        for rope in room.ropes:
+            rx = int(rope["x"] - cx)
+            y1, y2 = int(rope["y1"] - cy), int(rope["y2"] - cy)
+            pygame.draw.line(surf, (44, 37, 28), (rx, y1), (rx, y2), 3)
+            pygame.draw.line(surf, (204, 170, 112), (rx, y1), (rx, y2), 1)
+            for ry in range(y1 + 4, y2, 8):
+                pygame.draw.line(surf, (175, 142, 93), (rx - 3, ry), (rx + 3, ry), 1)
+
+        for box in self.hide_boxes:
+            if box["room"] != room.id or not box["alive"]:
+                continue
+            bx, by = int(box["x"] - cx), int(box["y"] - cy)
+            pygame.draw.rect(surf, (25, 30, 42), (bx, by, 16, 20))
+            pygame.draw.rect(surf, (168, 121, 72), (bx + 1, by + 1, 14, 18), 2)
+            pygame.draw.line(surf, (108, 77, 50), (bx + 2, by + 6), (bx + 14, by + 6), 1)
+            pygame.draw.line(surf, (108, 77, 50), (bx + 2, by + 13), (bx + 14, by + 13), 1)
+            pygame.draw.rect(surf, (242, 197, 103), (bx + 6, by + 8, 4, 4))
+
+        for mine in self.mines:
+            if not mine["alive"] or mine["room"] != room.id:
+                continue
+            visible = mine["owner"] == la.slot_id or math.hypot(la.cx - mine["x"], la.cy - mine["y"]) < 34.0
+            if not visible:
+                continue
+            mx, my = int(mine["x"] - cx), int(mine["y"] - cy)
+            col = (255, 76, 91) if mine["arm"] <= 0 else (230, 185, 85)
+            pygame.draw.rect(surf, (22, 24, 30), (mx - 4, my - 2, 8, 4))
+            pygame.draw.rect(surf, col, (mx - 3, my - 2, 6, 3))
+            if mine["arm"] <= 0:
+                surf.set_at((mx, my - 1), (255, 255, 220))
+
+        for portal in self.portals:
+            if portal["room"] != room.id:
+                continue
+            x, y = int(portal["x"] - cx), int(portal["y"] - cy)
+            color = tuple(portal["color"])
+            pygame.draw.ellipse(surf, (16, 20, 34), (x - 7, y - 12, 14, 24), 3)
+            pygame.draw.ellipse(surf, color, (x - 5, y - 10, 10, 20), 2)
+            pygame.draw.line(surf, (230, 245, 255), (x - 2, y + 6), (x + 3, y - 5), 1)
+
+        for drop in self.cosmetic_drops:
+            if drop["room"] == room.id:
+                pygame.draw.rect(surf, (18, 20, 28), (int(drop["x"] - cx), int(drop["y"] - cy), 7, 5))
+                pygame.draw.rect(surf, drop["color"], (int(drop["x"] - cx) + 1, int(drop["y"] - cy) + 1, 5, 3))
+
+        if self.game_mode == "hack" and self.mode == "multiplayer":
+            rid, x, y = self.hack_node
+            if rid == room.id:
+                sx, sy = int(x - cx), int(y - cy)
+                pygame.draw.circle(surf, (20, 24, 38), (sx, sy), 11)
+                pygame.draw.circle(surf, (85, 240, 255), (sx, sy), 8, 2)
+                pygame.draw.circle(surf, (255, 85, 130), (sx, sy), 4, 1)
+                pygame.draw.line(surf, (235, 250, 255), (sx, sy - 5), (sx, sy + 5), 1)
+                pygame.draw.line(surf, (235, 250, 255), (sx - 5, sy), (sx + 5, sy), 1)
+
+        if self.game_mode == "dismantle_bombs" and self.mode == "multiplayer":
+            rid, x, y = self.mode_bomb_site
+            if rid == room.id:
+                bx, by = int(x - cx), int(y - cy)
+                pygame.draw.circle(surf, (255, 70, 78), (bx, by), 8, 2)
+                self.assets.draw_text(surf, "SITE", bx, by - 12, (255, 130, 130), size="sm", center=True)
+
+        if self.game_mode == "jet_bombing" and self.jet_warning and self.jet_warning["room"] == room.id:
+            jx = int(self.jet_warning["x"] - cx)
+            progress = 1.0 - max(0.0, self.jet_warning["timer"]) / 2.2
+            jy = int(-8 + progress * 35 - cy)
+            for layer in range(4):
+                yy = jy - layer
+                pygame.draw.polygon(surf, (32 + layer * 12, 40 + layer * 15, 62 + layer * 18), [(jx - 16, yy + 3), (jx - 6, yy), (jx + 12, yy + 1), (jx + 18, yy + 3), (jx + 4, yy + 5)])
+            pygame.draw.polygon(surf, (195, 210, 236), [(jx - 13, jy + 2), (jx - 5, jy), (jx + 10, jy + 1), (jx + 15, jy + 3), (jx + 2, jy + 4)])
+            pygame.draw.line(surf, (255, 80, 84), (jx, 26), (jx, INTERNAL_H - 33), 1)
+
+        if self.game_mode == "pass_bomb" and self.pass_bomb_holder == la.slot_id:
+            pygame.draw.circle(surf, (255, 70, 75), (int(la.cx - cx), int(la.y - cy - 5)), 4)
+            pygame.draw.circle(surf, (255, 230, 120), (int(la.cx - cx), int(la.y - cy - 5)), 1)
 
     def _draw_opponent_locators(self, surf, la, room, cx, cy):
         """Draw Mini-Militia directional edge arrows pointing toward off-screen or adjacent-room opponents!"""
@@ -1372,6 +2191,26 @@ class CombatWorld:
         if la.keycards > 0:
             status_line += f" | KEY x{la.keycards}"
         self.assets.draw_text(surf, status_line, 8, 33, PALETTE["ui_green"] if la.crawling else PALETTE["white"], size="sm")
+        self.assets.draw_text(surf, f"GREN {la.grenades} | MINE {la.mine_charges}", 8, 47, (255, 190, 105), size="sm")
+        if la.umbrella_kind:
+            self.assets.draw_text(surf, f"UMBRELLA {int(la.umbrella_durability)}", 112, 47, (150, 230, 255), size="sm")
+
+        if self.mode == "multiplayer" and self.game_mode == "hack":
+            pygame.draw.rect(surf, (15, 20, 32), (174, 34, 132, 16), border_radius=3)
+            pygame.draw.rect(surf, (70, 210, 230), (174, 34, 132, 16), 1, border_radius=3)
+            pygame.draw.rect(surf, (70, 230, 160), (177, 42, int(60 * self.hack_progress[0] / 100), 5))
+            pygame.draw.rect(surf, (255, 82, 120), (243, 42, int(60 * self.hack_progress[1] / 100), 5))
+            self.assets.draw_text(surf, "HACK  A     B", 240, 37, (235, 245, 255), size="sm", center=True)
+        elif self.mode == "multiplayer" and self.game_mode == "dismantle_bombs":
+            if self.mode_bomb["planted"]:
+                self.assets.draw_text(surf, f"BOMB {self.mode_bomb['timer']:.0f}s DEFUSE {self.mode_bomb['progress']:.1f}/2", INTERNAL_W // 2, 42, (255, 120, 110), size="sm", center=True)
+            else:
+                self.assets.draw_text(surf, "E: PLANT AT SITE", INTERNAL_W // 2, 42, (255, 180, 120), size="sm", center=True)
+        elif self.mode == "multiplayer" and self.game_mode == "pass_bomb":
+            holder = self.agents.get(self.pass_bomb_holder)
+            self.assets.draw_text(surf, f"BOMB: {holder.name if holder else 'IN FLIGHT'} {max(0, self.pass_bomb_timer):.1f}s", INTERNAL_W // 2, 42, (255, 120, 110), size="sm", center=True)
+        elif self.mode == "multiplayer" and self.game_mode == "jet_bombing" and self.jet_warning:
+            self.assets.draw_text(surf, f"BOMBING RUN IN {self.jet_warning['timer']:.1f}s - MOVE!", INTERNAL_W // 2, 42, (255, 120, 100), size="sm", center=True)
 
         # Top-Center Mini Militia Match Timer & Mode Pill (Multiplayer)
         if self.mode == "multiplayer":
@@ -1460,3 +2299,10 @@ class CombatWorld:
             self.assets.draw_text(surf, f"RESPAWNING IN {max(0.1, la.respawn_timer):.1f}s", INTERNAL_W // 2, INTERNAL_H // 2 - 4, PALETTE["ui_red"], size="md", center=True)
             rem_lbl = "UNLIMITED LIVES" if self.unlimited_lives else f"{la.lives} LIVES REMAINING"
             self.assets.draw_text(surf, rem_lbl, INTERNAL_W // 2, INTERNAL_H // 2 + 10, PALETTE["white"], size="sm", center=True)
+            if self.mode == "multiplayer":
+                board = sorted(self.agents.values(), key=lambda a: (a.score, a.kills, a.lives), reverse=True)
+                top = INTERNAL_H // 2 + 24
+                pygame.draw.rect(surf, (10, 14, 23), (INTERNAL_W // 2 - 91, top, 182, 13 + len(board[:4]) * 12), border_radius=3)
+                self.assets.draw_text(surf, "MATCH SCOREBOARD  |  T CHAT", INTERNAL_W // 2, top + 2, PALETTE["ui_accent"], size="sm", center=True)
+                for i, agent in enumerate(board[:4]):
+                    self.assets.draw_text(surf, f"{i+1}. {agent.name[:8]}  {agent.score}PT  K:{agent.kills}", INTERNAL_W // 2 - 82, top + 14 + i * 12, agent.color, size="sm")
